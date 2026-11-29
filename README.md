@@ -35,23 +35,33 @@ Windows: 127.0.0.1:60174  ──portproxy──▶  tower:60174 ─▶FlagEmbedd
 
 ## Быстрый старт
 
-Нужны Linux, Python 3.11+ и [uv](https://docs.astral.sh/uv/).
+Нужны Linux, Python 3.11+ и [uv](https://docs.astral.sh/uv/) — в том числе
+uv, установленный как snap (`/snap/bin/uv`, `/snap/bin/uvx`).
+
+Разовый запуск:
 
 ```bash
-export HF_HOME=/var/lib/onesmcp-embeddings/hf-cache
-uvx --from git+https://github.com/grevinden/onesmcp-embeddings@v0.1.1 \
+uvx --from git+https://github.com/grevinden/onesmcp-embeddings@v0.1.2 \
+    onesmcp-embeddings-linux
+```
+
+Для постоянной службы команду лучше установить один раз — тогда systemd
+видит процесс как часть юнита, и логи попадают в `journalctl --user -u`:
+
+```bash
+uv tool install --from git+https://github.com/grevinden/onesmcp-embeddings@v0.1.2 \
     onesmcp-embeddings-linux
 ```
 
 При первом запуске служба сама скачает обе модели в `$HF_HOME`
-(по умолчанию `~/.cache/huggingface`) и напишет в лог, куда именно. Никаких
-отдельных шагов по загрузке весов не требуется.
+(по умолчанию `~/.cache/huggingface`) и напишет в лог, куда именно. Если веса
+уже есть, скачивание можно отключить переменной
+`ONESMCP_EMBEDDINGS_AUTO_DOWNLOAD=0`.
 
 Если хочется скачать заранее и видеть прогресс в терминале:
 
 ```bash
-export HF_HOME=/var/lib/onesmcp-embeddings/hf-cache
-uvx --from git+https://github.com/grevinden/onesmcp-embeddings@v0.1.1 \
+uvx --from git+https://github.com/grevinden/onesmcp-embeddings@v0.1.2 \
     onesmcp-embeddings-download-models
 ```
 
@@ -63,48 +73,68 @@ curl -s http://127.0.0.1:60174/health
 curl -s -X POST http://127.0.0.1:60174/encode \
   -H 'Content-Type: application/json' \
   -d '{"texts":["Пример текста"],"batch_size":8,"bulk":false}'
+curl -s -X POST http://127.0.0.1:60174/rerank \
+  -H 'Content-Type: application/json' \
+  -d '{"query":"запрос","candidates":[["a","первый текст"],["b","второй текст"]]}'
 ```
 
-## systemd
+`/stats` показывает `model_loaded`, `reranker_loaded`, `device` и
+`model_error`; сразу после старта модель может быть в `warming_up`.
 
-Пример готового юнита лежит в `onesmcp-embeddings.service`. Путь к `uvx`
-зависит от способа установки uv — проверьте `command -v uvx` и поправьте
-`ExecStart` при необходимости.
+## systemd (пользовательская служба)
 
-```ini
-[Unit]
-Description=one-s-mcp embeddings (Linux GPU)
-After=network-online.target
-
-[Service]
-Type=simple
-User=onesmcp
-Environment=HF_HOME=/var/lib/onesmcp-embeddings/hf-cache
-Environment=ONESMCP_EMBEDDINGS_HOST=127.0.0.1
-Environment=ONESMCP_EMBEDDINGS_PORT=60174
-Environment=MCP_EMBEDDINGS_DEVICE=cuda
-ExecStart=/usr/local/bin/uvx --from git+https://github.com/grevinden/onesmcp-embeddings@v0.1.1 onesmcp-embeddings-linux
-Restart=on-failure
-RestartSec=5
-
-[Install]
-WantedBy=multi-user.target
-```
-
-Установка:
+Готовый пример лежит в `onesmcp-embeddings.service`. Установка:
 
 ```bash
-sudo mkdir -p /var/lib/onesmcp-embeddings/hf-cache
-sudo chown -R onesmcp:onesmcp /var/lib/onesmcp-embeddings
-sudo cp onesmcp-embeddings.service /etc/systemd/system/
-sudo systemctl daemon-reload
-sudo systemctl enable --now onesmcp-embeddings
-journalctl -u onesmcp-embeddings -f
+uv tool install --from git+https://github.com/grevinden/onesmcp-embeddings@v0.1.2 \
+    onesmcp-embeddings-linux
+mkdir -p ~/.config/systemd/user
+cp onesmcp-embeddings.service ~/.config/systemd/user/
+systemctl --user daemon-reload
+systemctl --user enable --now onesmcp-embeddings.service
+journalctl --user -u onesmcp-embeddings -f
 ```
 
-Слушатель по умолчанию — `127.0.0.1`, как у оригинальной службы. Если он
-нужен из LAN, задайте `ONESMCP_EMBEDDINGS_HOST=0.0.0.0`. В отличие от
-оригинала, в этой службе нет `LoopbackGuard`.
+Чтобы служба поднималась после перезагрузки без входа в сессию:
+
+```bash
+loginctl enable-linger "$USER"
+```
+
+Слушатель по умолчанию — `127.0.0.1`, как у оригинальной службы. Для всех
+IPv4-адресов сделайте drop-in:
+
+```bash
+systemctl --user edit onesmcp-embeddings.service
+```
+
+```ini
+[Service]
+Environment=ONESMCP_EMBEDDINGS_HOST=0.0.0.0
+# если веса уже скачаны и сеть к Hugging Face не нужна:
+Environment=ONESMCP_EMBEDDINGS_AUTO_DOWNLOAD=0
+```
+
+Затем:
+
+```bash
+systemctl --user daemon-reload
+systemctl --user restart onesmcp-embeddings.service
+```
+
+Сервер использует IPv4-сокет, поэтому IPv6 не слушается. Адрес `0.0.0.0`
+открывает эндпоинты без авторизации — если фаервол включён, ограничьте порт
+`60174` доверенными адресами.
+
+### Почему не `uvx` в `ExecStart`
+
+Если uv установлен как snap, `uvx` создаёт transient scope
+`snap.astral-uv.uvx-*.scope`: сообщения приложения уходят в
+`journalctl --user -t uvx -f`, а не в `journalctl --user -u onesmcp-embeddings`.
+Поэтому служба запускает команду, установленную через `uv tool install`:
+`ExecStart=%h/.local/bin/onesmcp-embeddings-linux`. Так логи, `MainPID` и
+`NRestarts` привязаны к юниту. Ошибки прогрева и отказа реранкера пишутся в
+лог с трассировкой. В отличие от оригинала, здесь нет `LoopbackGuard`.
 
 ## Переменные окружения
 
@@ -150,7 +180,7 @@ uv run python -m onesmcp_embeddings_linux
 В каталоге `scripts/` есть проверки протокола и сверка с эталоном живой
 службы; эталоны лежат в `tests/fixtures/`.
 
-Версии фиксируются тегами `vX.Y.Z`. Текущая версия — `0.1.1`.
+Версии фиксируются тегами `vX.Y.Z`. Текущая версия — `0.1.2`.
 
 ## Лицензия
 

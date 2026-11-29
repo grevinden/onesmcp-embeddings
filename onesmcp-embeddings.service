@@ -1,17 +1,20 @@
+# Пользовательский юнит: положите в ~/.config/systemd/user/
+# и включите: systemctl --user enable --now onesmcp-embeddings.service
 [Unit]
 Description=one-s-mcp embeddings (Linux GPU)
 After=network-online.target
 
 [Service]
 Type=simple
-User=onesmcp
-Environment=HF_HOME=/var/lib/onesmcp-embeddings/hf-cache
+# Для прослушивания всех IPv4-адресов замените на 0.0.0.0 (например, drop-in).
 Environment=ONESMCP_EMBEDDINGS_HOST=127.0.0.1
 Environment=ONESMCP_EMBEDDINGS_PORT=60174
 Environment=MCP_EMBEDDINGS_DEVICE=cuda
-ExecStart=/usr/local/bin/uvx --from git+https://github.com/grevinden/onesmcp-embeddings@v0.1.1 onesmcp-embeddings-linux
+# Если веса уже лежат в кэше Hugging Face, раскомментируйте:
+# Environment=ONESMCP_EMBEDDINGS_AUTO_DOWNLOAD=0
+ExecStart=%h/.local/bin/onesmcp-embeddings-linux
 Restart=on-failure
 RestartSec=5
 
 [Install]
-WantedBy=multi-user.target
+WantedBy=default.target

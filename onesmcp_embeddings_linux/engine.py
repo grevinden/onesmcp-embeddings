@@ -67,9 +67,10 @@ def _resolve_device(requested: str) -> str:
 class _CrossEncoder:
     """Прямая обвязка transformers: логит классификатора → sigmoid.
 
-    FlagEmbedding.FlagReranker на transformers v5 зовёт удалённый
-    prepare_for_model, поэтому пары собираем сами через
-    build_inputs_with_special_tokens — это тот же результат.
+    transformers v5 убрал у быстрых токенизаторов низкоуровневые
+    ``build_inputs_with_special_tokens`` и
+    ``create_token_type_ids_from_sequences``, поэтому пары собираем обычным
+    вызовом токенизатора с ``text_pair`` — результат тот же и без приватных API.
     """
 
     def __init__(self, model_name: str, device: str, fp16: bool) -> None:
@@ -84,22 +85,15 @@ class _CrossEncoder:
         self.device = device
 
     def _pair(self, query: str, text: str, max_length: int) -> dict[str, Any]:
-        query_ids = self.tokenizer(
+        encoded = self.tokenizer(
             query,
-            add_special_tokens=False,
-            truncation=True,
-            max_length=max_length * 3 // 4,
-        )["input_ids"]
-        text_ids = self.tokenizer(
             text,
-            add_special_tokens=False,
+            add_special_tokens=True,
             truncation=True,
             max_length=max_length,
-        )["input_ids"]
-        item: dict[str, Any] = {
-            "input_ids": self.tokenizer.build_inputs_with_special_tokens(query_ids, text_ids)
-        }
-        token_types = self.tokenizer.create_token_type_ids_from_sequences(query_ids, text_ids)
+        )
+        item: dict[str, Any] = {"input_ids": encoded["input_ids"]}
+        token_types = encoded.get("token_type_ids")
         if token_types:
             item["token_type_ids"] = token_types
         return item
@@ -247,6 +241,7 @@ class EmbeddingsEngine:
                     self.settings.fp16,
                 )
                 self._device = device
+                log.info("реранкер загружен: %s на %s", self.settings.rerank_model, device)
         return self._reranker
 
     # ---------- расчёт ----------
@@ -312,7 +307,12 @@ class EmbeddingsEngine:
         *,
         warming: bool = False,
     ) -> tuple[list[dict[str, float]] | None, bool]:
-        reranker = self._ensure_reranker()
+        try:
+            reranker = self._ensure_reranker()
+        except Exception:
+            log.exception("не удалось подготовить реранкер")
+            self._reranker_failed = True
+            return None, False
         if reranker is None:
             return None, False
         try:
@@ -332,7 +332,8 @@ class EmbeddingsEngine:
                                 for (candidate_id, _), value in zip(group.candidates, values)
                             }
                         )
-        except FailedError:
+        except FailedError as error:
+            log.warning("реранкинг недоступен: %s", error)
             self._reranker_failed = True
             return None, False
         self._rerank_used = True
@@ -365,15 +366,20 @@ class EmbeddingsEngine:
         try:
             self.encode(["прогрев"], batch_size=1, bulk=False, headers={}, warming=True)
         except Exception:
-            pass
-        if self._ensure_reranker() is not None:
-            try:
-                self.rerank_many(
-                    [RerankGroup("прогрев", [("warmup", "прогрев переоценщика выдачи")])],
-                    warming=True,
-                )
-            except Exception:
-                pass
+            log.exception("прогрев модели эмбеддингов не удался")
+        try:
+            reranker = self._ensure_reranker()
+        except Exception:
+            log.exception("прогрев реранкера не удался")
+        else:
+            if reranker is not None:
+                try:
+                    self.rerank_many(
+                        [RerankGroup("прогрев", [("warmup", "прогрев переоценщика выдачи")])],
+                        warming=True,
+                    )
+                except Exception:
+                    log.exception("прогрев реранкера не удался")
 
 
 def _explain(error: BaseException) -> str:
