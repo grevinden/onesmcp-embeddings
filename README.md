@@ -134,7 +134,15 @@ systemctl --user restart onesmcp-embeddings.service
 Поэтому служба запускает команду, установленную через `uv tool install`:
 `ExecStart=%h/.local/bin/onesmcp-embeddings-linux`. Так логи, `MainPID` и
 `NRestarts` привязаны к юниту. Ошибки прогрева и отказа реранкера пишутся в
-лог с трассировкой. В отличие от оригинала, здесь нет `LoopbackGuard`.
+лог с трассировкой. В отличие от оригинала, здесь нет `LoopbackGuard` и двери
+расчёта: `ONESMCP_COMPUTE_PASS` принимается в конфигурации, но не проверяется,
+а `ONESMCP_COMPUTE_SESSION` не используется. Это осознанно — у службы один
+адресат расчёта (своя машина с GPU), а выдавать пропуска некому. В оригинале
+эти переменные приходят от серверной двери: `ONESMCP_COMPUTE_PASS` — секрет
+в заголовке `x-onesmcp-compute-pass`, `ONESMCP_COMPUTE_SESSION` — публичный
+номер сеанса в `x-onesmcp-compute-session`. Заголовок
+`x-onesmcp-compute-processor` в нашей реализации просто разрешает счёт CPU,
+когда он выставлен; политику «только служебная подготовка» мы не навязываем.
 
 ## Переменные окружения
 
@@ -153,6 +161,8 @@ systemctl --user restart onesmcp-embeddings.service
 | `ONESMCP_EMBEDDINGS_HOST` | `127.0.0.1` | адрес слушателя |
 | `ONESMCP_EMBEDDINGS_PORT` | `60174` | порт слушателя |
 | `ONESMCP_GPU_REQUIRED` | `0` | запретить CPU без заголовка `x-onesmcp-compute-processor` |
+| `ONESMCP_COMPUTE_PASS` | `` | объявлено для совместимости, не проверяется |
+| `ONESMCP_COMPUTE_SESSION` | — | не используется: адресат расчёта один |
 | `ONESMCP_EMBEDDINGS_LOGLEVEL` | `INFO` | уровень логов |
 
 Чтобы полностью отключить скачивание и работать только с готовым кэшем:
