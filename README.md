@@ -39,7 +39,7 @@ Windows: 127.0.0.1:60174  ──portproxy──▶  tower:60174 ─▶FlagEmbedd
 
 ```bash
 export HF_HOME=/var/lib/onesmcp-embeddings/hf-cache
-uvx --from git+https://github.com/grevinden/onesmcp-embeddings@v0.1.0 \
+uvx --from git+https://github.com/grevinden/onesmcp-embeddings@v0.1.1 \
     onesmcp-embeddings-linux
 ```
 
@@ -51,7 +51,7 @@ uvx --from git+https://github.com/grevinden/onesmcp-embeddings@v0.1.0 \
 
 ```bash
 export HF_HOME=/var/lib/onesmcp-embeddings/hf-cache
-uvx --from git+https://github.com/grevinden/onesmcp-embeddings@v0.1.0 \
+uvx --from git+https://github.com/grevinden/onesmcp-embeddings@v0.1.1 \
     onesmcp-embeddings-download-models
 ```
 
@@ -83,7 +83,7 @@ Environment=HF_HOME=/var/lib/onesmcp-embeddings/hf-cache
 Environment=ONESMCP_EMBEDDINGS_HOST=127.0.0.1
 Environment=ONESMCP_EMBEDDINGS_PORT=60174
 Environment=MCP_EMBEDDINGS_DEVICE=cuda
-ExecStart=/usr/local/bin/uvx --from git+https://github.com/grevinden/onesmcp-embeddings@v0.1.0 onesmcp-embeddings-linux
+ExecStart=/usr/local/bin/uvx --from git+https://github.com/grevinden/onesmcp-embeddings@v0.1.1 onesmcp-embeddings-linux
 Restart=on-failure
 RestartSec=5
 
@@ -150,7 +150,7 @@ uv run python -m onesmcp_embeddings_linux
 В каталоге `scripts/` есть проверки протокола и сверка с эталоном живой
 службы; эталоны лежат в `tests/fixtures/`.
 
-Версии фиксируются тегами `vX.Y.Z`. Текущая версия — `0.1.0`.
+Версии фиксируются тегами `vX.Y.Z`. Текущая версия — `0.1.1`.
 
 ## Лицензия
 
