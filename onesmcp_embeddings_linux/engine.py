@@ -146,7 +146,35 @@ class EmbeddingsEngine:
             "busy_with": self._holder,
             "model_error": self._model_error,
             "embeddings_busy": None,
+            "gpu_memory": self._gpu_memory(),
         }
+
+    def _gpu_memory(self) -> dict[str, int] | None:
+        try:
+            import torch
+
+            if not torch.cuda.is_available():
+                return None
+            free, total = torch.cuda.mem_get_info()
+            return {
+                "free": int(free),
+                "total": int(total),
+                "allocated": int(torch.cuda.memory_allocated()),
+                "reserved": int(torch.cuda.memory_reserved()),
+            }
+        except Exception:
+            return None
+
+    def count_tokens(self, texts: list[str]) -> int:
+        """Точное число токенов для поля ``usage`` в OpenAI-совместимом ответе."""
+        tokenizer = getattr(self._embedder, "tokenizer", None)
+        if tokenizer is None:
+            return 0
+        try:
+            return int(sum(len(tokenizer.encode(text, add_special_tokens=False)) for text in texts))
+        except Exception:
+            log.debug("не удалось посчитать токены", exc_info=True)
+            return 0
 
     # ---------- замок ----------
     @contextmanager

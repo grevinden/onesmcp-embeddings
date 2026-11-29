@@ -11,6 +11,9 @@ class _FakeTokenizer:
         self.with_token_types = with_token_types
         self.calls: list[tuple] = []
 
+    def encode(self, text, *, add_special_tokens=False):
+        return list(text)
+
     def __call__(self, query, text, **kwargs):
         self.calls.append((query, text, kwargs))
         result = {"input_ids": [0, 1, 2, 3]}
@@ -40,6 +43,17 @@ def test_pair_keeps_token_type_ids_when_tokenizer_returns_them():
     item = encoder._pair("q", "t", 512)
 
     assert item["token_type_ids"] == [0, 0, 1, 1]
+
+
+def test_count_tokens_uses_loaded_embedder_tokenizer():
+    engine = EmbeddingsEngine(Settings())
+    engine._embedder = type("_FakeEmbedder", (), {"tokenizer": _FakeTokenizer()})()
+
+    assert engine.count_tokens(["ab", "cde"]) == 5
+
+
+def test_count_tokens_without_model_returns_zero():
+    assert EmbeddingsEngine(Settings()).count_tokens(["ab"]) == 0
 
 
 def test_reranker_failure_is_logged_and_disables_reranker(monkeypatch, caplog):

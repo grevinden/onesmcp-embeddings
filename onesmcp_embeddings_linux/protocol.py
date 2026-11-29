@@ -5,6 +5,7 @@ from __future__ import annotations
 import gzip
 import io
 import json
+import time
 from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler
 from typing import Any
@@ -50,6 +51,15 @@ def plural_text(count: int) -> str:
     return "текстов"
 
 
+def _record(handler: BaseHTTPRequestHandler, status: int) -> None:
+    telemetry = getattr(handler, "telemetry", None)
+    if telemetry is None:
+        return
+    started = getattr(handler, "_started", None)
+    elapsed = 0.0 if started is None else (time.monotonic() - started) * 1000
+    telemetry.record(getattr(handler, "_route", "?"), elapsed, status)
+
+
 def send_json(handler: BaseHTTPRequestHandler, status: int, payload: Any) -> None:
     data = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
     handler.send_response(status)
@@ -57,6 +67,23 @@ def send_json(handler: BaseHTTPRequestHandler, status: int, payload: Any) -> Non
     handler.send_header("Content-Length", str(len(data)))
     handler.end_headers()
     handler.wfile.write(data)
+    _record(handler, status)
+
+
+def send_text(
+    handler: BaseHTTPRequestHandler,
+    status: int,
+    body: str,
+    *,
+    content_type: str = "text/html; charset=utf-8",
+) -> None:
+    data = body.encode("utf-8")
+    handler.send_response(status)
+    handler.send_header("Content-Type", content_type)
+    handler.send_header("Content-Length", str(len(data)))
+    handler.end_headers()
+    handler.wfile.write(data)
+    _record(handler, status)
 
 
 def too_much(reason: str) -> dict[str, Any]:
@@ -200,6 +227,63 @@ def _one_group(obj: Any) -> RerankGroup:
             raise BadRequest("плохой JSON-запрос")
         pairs.append((item[0], item[1]))
     return RerankGroup(query=query, candidates=pairs)
+
+
+def parse_openai_embeddings(obj: Any) -> tuple[list[str], str]:
+    """Разбор тела ``POST /v1/embeddings`` в стиле OpenAI API."""
+    if not isinstance(obj, dict):
+        raise BadRequest("плохой JSON-запрос")
+    value = obj.get("input")
+    if isinstance(value, str):
+        texts = [value]
+    elif isinstance(value, list) and all(isinstance(item, str) for item in value):
+        texts = value
+    else:
+        raise BadRequest("поле input должно быть строкой или массивом строк")
+    model = obj.get("model", "")
+    if not isinstance(model, str):
+        raise BadRequest("поле model должно быть строкой")
+    encoding = obj.get("encoding_format", "float")
+    if encoding not in {"float", "base64"}:
+        raise BadRequest("поддерживаются encoding_format=float и base64")
+    return texts, encoding
+
+
+def send_openai_error(
+    handler: BaseHTTPRequestHandler,
+    status: int,
+    message: str,
+    *,
+    code: str = "invalid_request_error",
+    error_type: str = "invalid_request_error",
+    param: str | None = None,
+) -> None:
+    send_json(
+        handler,
+        status,
+        {
+            "error": {
+                "message": message,
+                "type": error_type,
+                "param": param,
+                "code": code,
+            }
+        },
+    )
+
+
+def openai_models_payload(models: list[str]) -> dict[str, Any]:
+    created = int(time.time())
+    data = [
+        {
+            "id": model,
+            "object": "model",
+            "created": created,
+            "owned_by": "onesmcp-embeddings",
+        }
+        for model in dict.fromkeys(models)
+    ]
+    return {"object": "list", "data": data}
 
 
 def processor_allowed(headers: Any) -> bool:

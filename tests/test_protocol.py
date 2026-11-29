@@ -3,7 +3,9 @@ import pytest
 from onesmcp_embeddings_linux.protocol import (
     MAX_TEXTS,
     BadRequest,
+    openai_models_payload,
     parse_encode,
+    parse_openai_embeddings,
     parse_rerank,
     plural_text,
     processor_allowed,
@@ -56,6 +58,41 @@ def test_parse_rerank_both_forms():
     )
     assert batched is True
     assert len(groups) == 1
+
+
+def test_parse_openai_embeddings_string_and_batch():
+    texts, encoding = parse_openai_embeddings({"model": "bge-m3", "input": "текст"})
+    assert texts == ["текст"]
+    assert encoding == "float"
+
+    texts, encoding = parse_openai_embeddings(
+        {"input": ["a", "b"], "encoding_format": "base64"}
+    )
+    assert texts == ["a", "b"]
+    assert encoding == "base64"
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {},
+        {"input": 1},
+        {"input": ["a", 2]},
+        {"input": "a", "encoding_format": "blob"},
+        {"input": "a", "model": 1},
+    ],
+)
+def test_parse_openai_embeddings_rejects_bad_payload(payload):
+    with pytest.raises(BadRequest):
+        parse_openai_embeddings(payload)
+
+
+def test_openai_models_payload_shape():
+    payload = openai_models_payload(["a", "b", "a"])
+    assert payload["object"] == "list"
+    assert [item["id"] for item in payload["data"]] == ["a", "b"]
+    assert all(item["object"] == "model" for item in payload["data"])
+    assert all(item["owned_by"] == "onesmcp-embeddings" for item in payload["data"])
 
 
 def test_processor_allowed():

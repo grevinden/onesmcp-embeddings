@@ -2,7 +2,8 @@
 
 HTTP-служба эмбеддингов для [one-s-mcp](https://github.com/) на Linux-машине с GPU.
 Говорит тем же протоколом, что встроенный `mcp_embeddings`: `GET /stats`,
-`POST /encode`, `POST /encode_hybrid`, `POST /rerank`.
+`POST /encode`, `POST /encode_hybrid`, `POST /rerank`. Дополнительно есть
+OpenAI-совместимые `POST /v1/embeddings`, `GET /v1/models` и дашборд на `/`.
 
 Служба нужна, чтобы вынести расчёт отпечатков с Windows-машины на отдельный
 компьютер с видеокартой. MCP-сервисы, базы и gateway остаются на Windows;
@@ -31,7 +32,9 @@ Windows: 127.0.0.1:60174  ──portproxy──▶  tower:60174 ─▶FlagEmbedd
 - автоскачивание моделей при первом старте прямо в кэш Hugging Face;
 - те же коды ошибок и пределы, что у оригинала: `too_much`, `gpu_required`,
   `warming_up`, `indexing`, `search`, `engine_failed`;
-- gzip для `/rerank`, обе формы запроса (старая и пакетная).
+- gzip для `/rerank`, обе формы запроса (старая и пакетная);
+- OpenAI-совместимые `POST /v1/embeddings` и `GET /v1/models`;
+- дашборд `/` со статусом модели, ошибками, p95 и графиком загруженности.
 
 ## Быстрый старт
 
@@ -41,7 +44,7 @@ uv, установленный как snap (`/snap/bin/uv`, `/snap/bin/uvx`).
 Разовый запуск:
 
 ```bash
-uvx --from git+https://github.com/grevinden/onesmcp-embeddings@v0.1.2 \
+uvx --from git+https://github.com/grevinden/onesmcp-embeddings@v0.1.3 \
     onesmcp-embeddings-linux
 ```
 
@@ -49,7 +52,7 @@ uvx --from git+https://github.com/grevinden/onesmcp-embeddings@v0.1.2 \
 видит процесс как часть юнита, и логи попадают в `journalctl --user -u`:
 
 ```bash
-uv tool install --from git+https://github.com/grevinden/onesmcp-embeddings@v0.1.2 \
+uv tool install --from git+https://github.com/grevinden/onesmcp-embeddings@v0.1.3 \
     onesmcp-embeddings-linux
 ```
 
@@ -61,7 +64,7 @@ uv tool install --from git+https://github.com/grevinden/onesmcp-embeddings@v0.1.
 Если хочется скачать заранее и видеть прогресс в терминале:
 
 ```bash
-uvx --from git+https://github.com/grevinden/onesmcp-embeddings@v0.1.2 \
+uvx --from git+https://github.com/grevinden/onesmcp-embeddings@v0.1.3 \
     onesmcp-embeddings-download-models
 ```
 
@@ -81,12 +84,66 @@ curl -s -X POST http://127.0.0.1:60174/rerank \
 `/stats` показывает `model_loaded`, `reranker_loaded`, `device` и
 `model_error`; сразу после старта модель может быть в `warming_up`.
 
+## Дашборд
+
+Главная страница `http://127.0.0.1:60174/` показывает текущее состояние:
+загружена ли модель и реранкер, устройство, занят ли движок, ошибки модели,
+число запросов и ошибок, средний отклик и p95, использование видеопамяти.
+График загруженности строится на Canvas без внешних библиотек: синяя линия —
+запросы, жёлтая — среднее время отклика. Можно переключить период (1/5/15
+минут) и поставить обновление на паузу.
+
+Телеметрия хранится в памяти (последние 5000 запросов) и сбрасывается при
+перезапуске. Служебные опросы `/`, `/metrics`, `/health` и `/stats` в график не
+попадают. Данные для страницы отдаёт `GET /metrics?window=300`, где `window` —
+число секунд от 1 до 3600; ответ содержит блоки `stats` и `telemetry`.
+
+## OpenAI-совместимый API
+
+Служба принимает стандартные вызовы клиентов OpenAI — достаточно указать
+`base_url`. Ключ не проверяется, но клиенты требуют его наличия:
+
+```python
+from openai import OpenAI
+
+client = OpenAI(
+    base_url="http://127.0.0.1:60174/v1",
+    api_key="not-needed",
+)
+response = client.embeddings.create(
+    model="BAAI/bge-m3",
+    input=["первый текст", "второй текст"],
+)
+print(len(response.data[0].embedding), response.usage.prompt_tokens)
+```
+
+То же через `curl`:
+
+```bash
+curl -s http://127.0.0.1:60174/v1/models
+curl -s -X POST http://127.0.0.1:60174/v1/embeddings \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"BAAI/bge-m3","input":["первый текст","второй текст"]}'
+```
+
+Поддерживаются `input` строкой или массивом строк, `encoding_format=float`
+(по умолчанию) и `base64`. Поле `model` в запросе не проверяется: в ответе
+возвращается фактически загруженная модель. В `usage.prompt_tokens` и
+`usage.total_tokens` — точное число токенов токенизатора `bge-m3`. Ошибки
+приходят в стандартном формате OpenAI:
+
+```json
+{"error":{"message":"...","type":"invalid_request_error","param":null,"code":"invalid_request_error"}}
+```
+
+Действуют те же пределы: 2048 текстов на запрос и 2048 байт на текст.
+
 ## systemd (пользовательская служба)
 
 Готовый пример лежит в `onesmcp-embeddings.service`. Установка:
 
 ```bash
-uv tool install --from git+https://github.com/grevinden/onesmcp-embeddings@v0.1.2 \
+uv tool install --from git+https://github.com/grevinden/onesmcp-embeddings@v0.1.3 \
     onesmcp-embeddings-linux
 mkdir -p ~/.config/systemd/user
 cp onesmcp-embeddings.service ~/.config/systemd/user/
@@ -144,6 +201,55 @@ systemctl --user restart onesmcp-embeddings.service
 `x-onesmcp-compute-processor` в нашей реализации просто разрешает счёт CPU,
 когда он выставлен; политику «только служебная подготовка» мы не навязываем.
 
+## Docker и деплой на GitHub
+
+Образ один для всех видеокарт NVIDIA: база — последний CUDA 13
+(`nvidia/cuda:13.5.0-runtime-ubuntu24.04`). Исходники внутри образа не
+собираются: устанавливается uv, после чего `uv tool install` берёт приложение
+из основной ветки репозитория:
+
+```bash
+uv tool install --from git+https://github.com/grevinden/onesmcp-embeddings@main \
+    onesmcp-embeddings-linux
+```
+
+При push тега `v*` workflow `.github/workflows/docker-publish.yml` публикует
+готовый образ в GitHub Container Registry:
+`ghcr.io/grevinden/onesmcp-embeddings:<version>`, `v<version>`, `latest` и
+`sha-<commit>`.
+
+Локальная сборка (необязательна — образ можно сразу тянуть из GHCR):
+
+```bash
+docker build -t onesmcp-embeddings:local .
+```
+
+Запуск с уже скачанными моделями. `HF_HOME` не задаётся: кэш Hugging Face
+сам находится в `~/.cache/huggingface`, поэтому монтируем его в домашний
+каталог `root` внутри контейнера:
+
+Контейнер слушает 80-й порт. Запуск с публикацией на локальный 80-й:
+
+```bash
+docker run --rm --gpus all -p 127.0.0.1:80:80 \
+  -v "$HOME/.cache/huggingface:/root/.cache/huggingface" \
+  ghcr.io/grevinden/onesmcp-embeddings:0.1.3
+```
+
+Внутренний порт можно изменить переменной `ONESMCP_EMBEDDINGS_PORT`. В образе
+уже выставлен `ONESMCP_EMBEDDINGS_AUTO_DOWNLOAD=0`, то есть модели должны быть
+скачаны заранее. Если нужно скачивать при старте, добавьте
+`-e ONESMCP_EMBEDDINGS_AUTO_DOWNLOAD=1`. Образ предназначен только для
+NVIDIA GPU, запуск требует `nvidia-container-toolkit` и `--gpus all`; без
+видеокарты расчёт эмбеддингов запрещён. Для доступа из LAN замените
+`-p 127.0.0.1:80:80` на `-p 80:80`: эндпоинты без авторизации, поэтому порт
+лучше ограничить фаерволом. Проверка контейнера:
+
+```bash
+curl -s http://127.0.0.1/health
+curl -s http://127.0.0.1/v1/models
+```
+
 ## Переменные окружения
 
 | Переменная | По умолчанию | Что задаёт |
@@ -190,7 +296,7 @@ uv run python -m onesmcp_embeddings_linux
 В каталоге `scripts/` есть проверки протокола и сверка с эталоном живой
 службы; эталоны лежат в `tests/fixtures/`.
 
-Версии фиксируются тегами `vX.Y.Z`. Текущая версия — `0.1.2`.
+Версии фиксируются тегами `vX.Y.Z`. Текущая версия — `0.1.3`.
 
 ## Лицензия
 
