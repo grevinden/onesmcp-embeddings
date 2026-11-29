@@ -1,0 +1,41 @@
+[build-system]
+requires = ["hatchling>=1.27"]
+build-backend = "hatchling.build"
+
+[project]
+name = "onesmcp-embeddings-linux"
+version = "0.1.0"
+description = "HTTP-служба эмбеддингов, совместимая с mcp_embeddings из one-s-mcp, для Linux с GPU"
+readme = "README.md"
+requires-python = ">=3.11"
+license = { file = "LICENSE" }
+authors = [{ name = "user" }]
+keywords = ["1c", "one-s-mcp", "embeddings", "bge-m3", "mcp"]
+classifiers = [
+  "Programming Language :: Python :: 3",
+  "Operating System :: POSIX :: Linux",
+]
+dependencies = [
+  "flagembedding==1.4.0",
+  "torch>=2.13,<3",
+  "transformers>=5.10,<6",
+  "numpy>=2,<3",
+  "sentencepiece>=0.2",
+  "huggingface-hub>=0.30,<1",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8,<10"]
+
+[project.scripts]
+onesmcp-embeddings-linux = "onesmcp_embeddings_linux.server:main"
+onesmcp-embeddings-download-models = "onesmcp_embeddings_linux.download:main"
+
+[project.urls]
+Homepage = "https://github.com/grevinden/onesmcp-embeddings"
+
+[tool.hatch.build.targets.wheel]
+packages = ["onesmcp_embeddings_linux"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

@@ -1,0 +1,169 @@
+# -*- coding: utf-8 -*-
+"""Минимальный HTTP-сервер на стандартной библиотеке.
+
+Повторяет только служебные HTTP-роуты mcp_embeddings; MCP-протокол здесь
+не нужен — потребители ходят именно по /encode, /encode_hybrid, /rerank.
+"""
+from __future__ import annotations
+
+import logging
+import os
+import threading
+from dataclasses import asdict
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from typing import Any
+from urllib.parse import urlparse
+
+from .config import Settings
+from .engine import BusyError, CpuComputeForbidden, EmbeddingsEngine, FailedError
+from .protocol import (
+    ENGINE_FAILED_CODE,
+    GPU_REQUIRED_CODE,
+    BadRequest,
+    body_json,
+    parse_encode,
+    parse_json,
+    parse_rerank,
+    send_json,
+    too_many,
+)
+
+log = logging.getLogger("onesmcp_embeddings_linux")
+
+
+class _Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    engine: EmbeddingsEngine
+
+    def log_message(self, fmt: str, *args: Any) -> None:
+        log.debug("%s - %s", self.address_string(), fmt % args)
+
+    def do_GET(self) -> None:  # noqa: N802
+        path = urlparse(self.path).path
+        if path == "/stats":
+            send_json(self, 200, self.engine.snapshot())
+        elif path == "/health":
+            send_json(self, 200, {"ok": True})
+        else:
+            send_json(self, 404, {"error": "не найдено"})
+
+    def do_POST(self) -> None:  # noqa: N802
+        path = urlparse(self.path).path
+        try:
+            if path == "/encode":
+                self._encode(hybrid=False)
+            elif path == "/encode_hybrid":
+                self._encode(hybrid=True)
+            elif path == "/rerank":
+                self._rerank()
+            else:
+                send_json(self, 404, {"error": "не найдено"})
+        except BadRequest:
+            send_json(self, 400, {"error": "плохой JSON-запрос"})
+
+    # ---------- маршруты ----------
+    def _encode(self, *, hybrid: bool) -> None:
+        obj = parse_json(self)
+        if isinstance(obj, dict) and "code" in obj and "error" in obj:
+            send_json(self, 400, obj)
+            return
+        texts, batch_size, bulk = parse_encode(obj)
+        refusal = too_many(len(texts))
+        if refusal is not None:
+            send_json(self, 400, refusal)
+            return
+        try:
+            if hybrid:
+                vectors = self.engine.encode_hybrid(
+                    texts, batch_size=batch_size, bulk=bulk, headers=self.headers
+                )
+                payload = {"vectors": [asdict(vector) for vector in vectors]}
+            else:
+                vectors = self.engine.encode(
+                    texts, batch_size=batch_size, bulk=bulk, headers=self.headers
+                )
+                payload = {"vectors": vectors}
+            send_json(self, 200, payload)
+        except BusyError as error:
+            body: dict[str, Any] = {"error": str(error)}
+            if error.holder is not None:
+                body["code"] = error.holder
+            send_json(self, 503, body)
+        except CpuComputeForbidden as error:
+            send_json(self, 503, {"error": str(error), "code": GPU_REQUIRED_CODE})
+        except FailedError as error:
+            send_json(self, 500, {"error": str(error), "code": ENGINE_FAILED_CODE})
+
+    def _rerank(self) -> None:
+        obj = body_json(self)
+        if isinstance(obj, dict) and "code" in obj and "error" in obj:
+            send_json(self, 400, obj)
+            return
+        if isinstance(obj, dict) and set(obj) == {"error"}:
+            send_json(self, 400, obj)
+            return
+        try:
+            groups, batched = parse_rerank(obj)
+        except BadRequest:
+            send_json(self, 400, {"error": "плохой JSON-запрос"})
+            return
+        refusal = too_many(sum(len(group.candidates) for group in groups))
+        if refusal is not None:
+            send_json(self, 400, refusal)
+            return
+        try:
+            scores, available = self.engine.rerank_many(groups)
+        except BusyError as error:
+            body: dict[str, Any] = {"error": str(error)}
+            if error.holder is not None:
+                body["code"] = error.holder
+            send_json(self, 503, body)
+            return
+        except FailedError as error:
+            send_json(self, 500, {"error": str(error), "code": ENGINE_FAILED_CODE})
+            return
+        if batched:
+            send_json(self, 200, {"scores": scores, "available": available})
+        else:
+            send_json(
+                self,
+                200,
+                {"scores": scores[0] if scores else None, "available": available},
+            )
+
+
+def build_server(settings: Settings | None = None) -> tuple[ThreadingHTTPServer, EmbeddingsEngine]:
+    settings = settings or Settings()
+    engine = EmbeddingsEngine(settings)
+    _Handler.engine = engine
+    server = ThreadingHTTPServer((settings.host, settings.port), _Handler)
+    server.daemon_threads = True
+    return server, engine
+
+
+def main() -> None:
+    level_name = os.environ.get("ONESMCP_EMBEDDINGS_LOGLEVEL", "INFO").upper()
+    level = getattr(logging, level_name, logging.INFO)
+    logging.basicConfig(level=level, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    settings = Settings()
+    server, engine = build_server(settings)
+    threading.Thread(target=engine.warm_up, name="warm-up", daemon=True).start()
+    cache = os.environ.get("HF_HOME") or "~/.cache/huggingface"
+    log.info("кэш Hugging Face: %s", cache)
+    log.info(
+        "служба эмбеддингов слушает %s:%s, модель=%s, устройство=%s",
+        settings.host,
+        settings.port,
+        settings.model,
+        settings.device,
+    )
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.server_close()
+
+
+if __name__ == "__main__":
+    main()

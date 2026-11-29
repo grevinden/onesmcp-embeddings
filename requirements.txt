@@ -1,0 +1,8 @@
+# Версии сверены с поставкой one-s-mcp и с пробой на живой службе 60174.
+# На Linux с CUDA вместо первой строки torch ставим сборку под свой драйвер,
+# например: uv pip install torch==2.13.0 --index-url https://download.pytorch.org/whl/cu124
+flagembedding==1.4.0
+torch>=2.13,<3
+transformers>=5.10,<6
+numpy>=2,<3
+sentencepiece>=0.2
