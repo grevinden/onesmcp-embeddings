@@ -213,8 +213,8 @@ uv tool install --from git+https://github.com/grevinden/onesmcp-embeddings@main 
     onesmcp-embeddings-linux
 ```
 
-При push тега `v*` workflow `.github/workflows/docker-publish.yml` публикует
-готовый образ в GitHub Container Registry:
+При каждом push в `main` и при push тега `v*` workflow
+`.github/workflows/docker-publish.yml` публикует готовый образ в GitHub Container Registry:
 `ghcr.io/grevinden/onesmcp-embeddings:<version>`, `v<version>`, `latest` и
 `sha-<commit>`.
 
