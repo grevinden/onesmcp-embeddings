@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "onesmcp-embeddings-linux"
-version = "0.1.3"
+version = "0.1.4"
 description = "HTTP-служба эмбеддингов, совместимая с mcp_embeddings из one-s-mcp, для Linux с GPU"
 readme = "README.md"
 requires-python = ">=3.11"

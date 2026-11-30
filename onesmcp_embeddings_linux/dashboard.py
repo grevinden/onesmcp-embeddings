@@ -36,6 +36,11 @@ DASHBOARD_HTML = r"""<!doctype html>
   th, td { text-align: left; padding: 6px 8px; border-bottom: 1px solid #30363d; }
   th { color: #8b949e; font-weight: 500; }
   .muted { color: #8b949e; font-size: 12px; }
+  .dlrow { margin-top: 10px; }
+  .dlhead { display: flex; justify-content: space-between; gap: 12px; font-size: 13px; }
+  .bar { height: 8px; background: #21262d; border-radius: 999px; overflow: hidden; margin-top: 5px; }
+  .bar > i { display: block; height: 100%; width: 0; background: #1f6feb; transition: width .4s; }
+  .bar.error > i { background: #b62324; }
 </style>
 </head>
 <body>
@@ -44,6 +49,10 @@ DASHBOARD_HTML = r"""<!doctype html>
   <span id="status" class="pill">подключение…</span>
 </header>
 <main>
+  <section class="panel" id="download-panel" style="display:none">
+    <strong id="download-title">Подготовка моделей</strong>
+    <div id="downloads"></div>
+  </section>
   <section class="cards">
     <div class="card"><div class="label">Модель</div><div class="value" id="model">—</div></div>
     <div class="card"><div class="label">Реранкер</div><div class="value" id="reranker">—</div></div>
@@ -90,6 +99,44 @@ DASHBOARD_HTML = r"""<!doctype html>
   const fmt = value => value == null ? '—' : String(value);
   const mib = bytes => bytes == null ? '—' : (bytes / 1048576).toFixed(0) + ' MiB';
 
+  function downloadLabel(item) {
+    const percent = Math.round(item.percent || 0);
+    if (item.status === 'error') return 'ошибка: ' + (item.error || 'неизвестно');
+    if (item.status === 'ready') return item.cached ? 'уже в кэше' : 'скачано';
+    if (item.status === 'local') return 'локальный кэш';
+    if (item.status === 'downloading') {
+      return percent + '%' + (item.total ? ' · ' + mib(item.downloaded) + ' / ' + mib(item.total) : '');
+    }
+    return 'проверка кэша…';
+  }
+
+  function renderDownloads(items) {
+    const panel = $('download-panel');
+    const container = $('downloads');
+    panel.style.display = items.length ? 'block' : 'none';
+    const active = items.some(item => ['pending', 'checking', 'downloading'].includes(item.status));
+    $('download-title').textContent = active ? 'Загрузка моделей…' : 'Модели';
+    container.innerHTML = '';
+    for (const item of items) {
+      const row = document.createElement('div');
+      row.className = 'dlrow';
+      const head = document.createElement('div');
+      head.className = 'dlhead';
+      const name = document.createElement('span');
+      name.textContent = item.repo;
+      const label = document.createElement('span');
+      label.textContent = downloadLabel(item);
+      head.append(name, label);
+      const bar = document.createElement('div');
+      bar.className = 'bar' + (item.status === 'error' ? ' error' : '');
+      const fill = document.createElement('i');
+      fill.style.width = Math.max(0, Math.min(100, item.percent || 0)) + '%';
+      bar.appendChild(fill);
+      row.append(head, bar);
+      container.appendChild(row);
+    }
+  }
+
   async function refresh() {
     try {
       const response = await fetch('/metrics?window=' + windowSec, {cache: 'no-store'});
@@ -97,12 +144,20 @@ DASHBOARD_HTML = r"""<!doctype html>
       const stats = data.stats || {};
       const metrics = data.telemetry || {};
       const gpu = stats.gpu_memory || {};
+      const downloads = stats.download || [];
+      const loading = downloads.find(item =>
+        item.status === 'downloading' || item.status === 'checking' || item.status === 'pending');
 
       const status = $('status');
       status.textContent = stats.model_error ? 'ошибка модели'
+        : loading ? (loading.status === 'downloading'
+            ? 'загрузка моделей ' + Math.round(loading.percent || 0) + '%'
+            : 'проверка моделей')
         : stats.busy_with ? 'занят: ' + stats.busy_with
         : stats.model_loaded ? 'готов' : 'прогрев';
-      status.className = 'pill' + (stats.model_error ? ' bad' : (stats.busy_with ? ' warn' : ''));
+      status.className = 'pill' + (stats.model_error ? ' bad'
+        : (loading || stats.busy_with ? ' warn' : ''));
+      renderDownloads(downloads);
       $('model').textContent = stats.model_loaded ? 'загружена' : 'нет';
       $('reranker').textContent = stats.reranker_loaded ? 'загружен' : 'нет';
       $('device').textContent = fmt(stats.device);

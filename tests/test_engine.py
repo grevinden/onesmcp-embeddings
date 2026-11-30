@@ -70,3 +70,43 @@ def test_reranker_failure_is_logged_and_disables_reranker(monkeypatch, caplog):
     assert (scores, available) == (None, False)
     assert engine._reranker_failed is True
     assert "не удалось подготовить реранкер" in caplog.text
+
+
+def test_prepare_models_reports_progress_and_marks_ready(monkeypatch):
+    engine = EmbeddingsEngine(Settings(rerank_mode="off"))
+    observed = {}
+
+    def _snapshot(repo_id, *, tqdm_class):
+        bar = tqdm_class(total=200, initial=0, disable=True)
+        bar.update(100)
+        observed["during"] = engine.download_status()[0]
+        return "/cache/" + repo_id
+
+    monkeypatch.setattr("huggingface_hub.snapshot_download", _snapshot, raising=False)
+
+    engine.prepare_models()
+
+    assert observed["during"]["status"] == "downloading"
+    assert observed["during"]["percent"] == 50.0
+    status = engine.download_status()[0]
+    assert status["status"] == "ready"
+    assert status["percent"] == 100.0
+    assert status["cached"] is False
+    assert status["repo"] == engine.settings.model
+    assert "download" in engine.snapshot()
+
+
+def test_prepare_models_marks_already_cached(monkeypatch):
+    engine = EmbeddingsEngine(Settings(rerank_mode="off"))
+
+    monkeypatch.setattr(
+        "huggingface_hub.snapshot_download",
+        lambda repo_id, **kwargs: "/cache/" + repo_id,
+        raising=False,
+    )
+
+    engine.prepare_models()
+
+    status = engine.download_status()[0]
+    assert status["status"] == "ready"
+    assert status["cached"] is True

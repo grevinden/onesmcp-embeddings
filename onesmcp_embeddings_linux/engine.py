@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import math
 import threading
+import time
 from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Any, Generator, Iterable
@@ -134,6 +135,8 @@ class EmbeddingsEngine:
         self._reranker: _CrossEncoder | None = None
         self._reranker_failed = False
         self._device = settings.device
+        self._downloads: dict[str, dict[str, Any]] = {}
+        self._download_lock = threading.Lock()
 
     # ---------- состояние ----------
     def snapshot(self) -> dict[str, Any]:
@@ -147,7 +150,81 @@ class EmbeddingsEngine:
             "model_error": self._model_error,
             "embeddings_busy": None,
             "gpu_memory": self._gpu_memory(),
+            "download": self.download_status(),
         }
+
+    # ---------- прогресс загрузки моделей ----------
+    def download_status(self) -> list[dict[str, Any]]:
+        with self._download_lock:
+            return [dict(item) for item in self._downloads.values()]
+
+    def _set_download(self, repo: str, **fields: Any) -> None:
+        with self._download_lock:
+            item = self._downloads.setdefault(
+                repo,
+                {
+                    "repo": repo,
+                    "status": "pending",
+                    "percent": 0.0,
+                    "downloaded": 0,
+                    "total": 0,
+                    "cached": False,
+                },
+            )
+            item.update(fields)
+            item["updated"] = round(time.time(), 3)
+
+    def _report_download(self, repo: str, done: int, total: int) -> None:
+        with self._download_lock:
+            item = self._downloads.setdefault(
+                repo,
+                {
+                    "repo": repo,
+                    "status": "pending",
+                    "percent": 0.0,
+                    "downloaded": 0,
+                    "total": 0,
+                    "cached": False,
+                },
+            )
+            item["downloaded"] = max(int(item.get("downloaded", 0)), int(done))
+            item["total"] = max(int(item.get("total", 0)), int(total or 0))
+            if item["total"] > 0:
+                item["percent"] = round(
+                    max(
+                        float(item.get("percent", 0.0)),
+                        min(100.0, item["downloaded"] * 100.0 / item["total"]),
+                    ),
+                    1,
+                )
+                item["status"] = "downloading"
+            item["updated"] = round(time.time(), 3)
+
+    def _progress_class(self, repo: str) -> type[Any]:
+        """Перехватываем progress bar huggingface_hub для дашборда."""
+        from huggingface_hub.utils import tqdm as hf_tqdm
+
+        engine = self
+
+        class _ReportingTqdm(hf_tqdm):  # type: ignore[misc, valid-type]
+            def __init__(self, *args: Any, **kwargs: Any) -> None:
+                super().__init__(*args, **kwargs)
+                # tqdm не увеличивает счётчик, если бары отключены (без TTY),
+                # поэтому прогресс ведём сами — он нужен дашборду.
+                self._reported = int(kwargs.get("initial", 0) or 0)
+                engine._report_download(repo, self._reported, int(self.total or 0))
+
+            def update(self, n: int | float | None = 1) -> bool | None:
+                result = super().update(n)
+                self._reported += int(n or 0)
+                engine._report_download(repo, self._reported, int(self.total or 0))
+                return result
+
+            def close(self) -> None:
+                engine._report_download(repo, self._reported, int(self.total or 0))
+                super().close()
+
+        return _ReportingTqdm
 
     def _gpu_memory(self) -> dict[str, int] | None:
         try:
@@ -367,26 +444,57 @@ class EmbeddingsEngine:
         self._rerank_used = True
         return all_scores, True
 
-    def prepare_models(self) -> None:
-        """Скачать недостающие веса в кэш Hugging Face до первого запроса."""
-        if not self.settings.auto_download:
-            log.info("автозагрузка моделей отключена — используем только локальный кэш")
-            return
-        repos: list[str] = [self.settings.model]
+    def _model_repos(self) -> list[str]:
+        repos = [self.settings.model]
         if self.settings.rerank_mode != "off" and self.settings.rerank_model not in repos:
             repos.append(self.settings.rerank_model)
+        return repos
+
+    def prepare_models(self) -> None:
+        """Скачать недостающие веса в кэш Hugging Face до первого запроса."""
+        repos = self._model_repos()
+        if not self.settings.auto_download:
+            log.info("автозагрузка моделей отключена — используем только локальный кэш")
+            for repo in repos:
+                self._set_download(repo, status="local", percent=100.0, cached=True)
+            return
+        for repo in repos:
+            self._set_download(
+                repo,
+                status="checking",
+                percent=0.0,
+                downloaded=0,
+                total=0,
+                cached=False,
+                error=None,
+            )
         try:
             from huggingface_hub import snapshot_download
         except Exception as error:  # pragma: no cover - зависит от окружения
             log.warning("не могу импортировать huggingface_hub: %s", error)
+            for repo in repos:
+                self._set_download(repo, status="error", error=str(error))
             return
         for repo in repos:
             log.info("проверяю/скачиваю %s в кэш Hugging Face", repo)
             try:
-                path = snapshot_download(repo_id=repo)
+                path = snapshot_download(
+                    repo_id=repo, tqdm_class=self._progress_class(repo)
+                )
             except Exception as error:
                 log.warning("не удалось подготовить %s: %s", repo, error)
+                self._set_download(repo, status="error", error=str(error))
             else:
+                with self._download_lock:
+                    downloaded = self._downloads.get(repo, {}).get("downloaded", 0)
+                self._set_download(
+                    repo,
+                    status="ready",
+                    percent=100.0,
+                    cached=not downloaded,
+                    path=path,
+                    error=None,
+                )
                 log.info("модель %s готова: %s", repo, path)
 
     def warm_up(self) -> None:

@@ -44,7 +44,7 @@ uv, установленный как snap (`/snap/bin/uv`, `/snap/bin/uvx`).
 Разовый запуск:
 
 ```bash
-uvx --from git+https://github.com/grevinden/onesmcp-embeddings@v0.1.3 \
+uvx --from git+https://github.com/grevinden/onesmcp-embeddings@v0.1.4 \
     onesmcp-embeddings-linux
 ```
 
@@ -52,7 +52,7 @@ uvx --from git+https://github.com/grevinden/onesmcp-embeddings@v0.1.3 \
 видит процесс как часть юнита, и логи попадают в `journalctl --user -u`:
 
 ```bash
-uv tool install --from git+https://github.com/grevinden/onesmcp-embeddings@v0.1.3 \
+uv tool install --from git+https://github.com/grevinden/onesmcp-embeddings@v0.1.4 \
     onesmcp-embeddings-linux
 ```
 
@@ -64,7 +64,7 @@ uv tool install --from git+https://github.com/grevinden/onesmcp-embeddings@v0.1.
 Если хочется скачать заранее и видеть прогресс в терминале:
 
 ```bash
-uvx --from git+https://github.com/grevinden/onesmcp-embeddings@v0.1.3 \
+uvx --from git+https://github.com/grevinden/onesmcp-embeddings@v0.1.4 \
     onesmcp-embeddings-download-models
 ```
 
@@ -89,7 +89,10 @@ curl -s -X POST http://127.0.0.1:60174/rerank \
 Главная страница `http://127.0.0.1:60174/` показывает текущее состояние:
 загружена ли модель и реранкер, устройство, занят ли движок, ошибки модели,
 число запросов и ошибок, средний отклик и p95, использование видеопамяти.
-График загруженности строится на Canvas без внешних библиотек: синяя линия —
+Если модели ещё скачиваются, вверху показывается прогресс по каждому
+репозиторию (процент и объём), а в статусе — «загрузка моделей N%». Для вес,
+уже имеющихся в кэше, показывается «уже в кэше». График загруженности
+строится на Canvas без внешних библиотек: синяя линия —
 запросы, жёлтая — среднее время отклика. Можно переключить период (1/5/15
 минут) и поставить обновление на паузу.
 
@@ -143,7 +146,7 @@ curl -s -X POST http://127.0.0.1:60174/v1/embeddings \
 Готовый пример лежит в `onesmcp-embeddings.service`. Установка:
 
 ```bash
-uv tool install --from git+https://github.com/grevinden/onesmcp-embeddings@v0.1.3 \
+uv tool install --from git+https://github.com/grevinden/onesmcp-embeddings@v0.1.4 \
     onesmcp-embeddings-linux
 mkdir -p ~/.config/systemd/user
 cp onesmcp-embeddings.service ~/.config/systemd/user/
@@ -224,7 +227,8 @@ uv tool install --from git+https://github.com/grevinden/onesmcp-embeddings@main 
 docker build -t onesmcp-embeddings:local .
 ```
 
-Запуск с уже скачанными моделями. `HF_HOME` не задаётся: кэш Hugging Face
+Запуск: при первом старте модели скачиваются сами, при последующих —
+берутся из кэша без повторной загрузки. `HF_HOME` не задаётся: кэш Hugging Face
 сам находится в `~/.cache/huggingface`, поэтому монтируем его в домашний
 каталог `root` внутри контейнера:
 
@@ -233,15 +237,17 @@ docker build -t onesmcp-embeddings:local .
 ```bash
 docker run --rm --gpus all -p 127.0.0.1:80:80 \
   -v "$HOME/.cache/huggingface:/root/.cache/huggingface" \
-  ghcr.io/grevinden/onesmcp-embeddings:0.1.3
+  ghcr.io/grevinden/onesmcp-embeddings:0.1.4
 ```
 
 Внутренний порт можно изменить переменной `ONESMCP_EMBEDDINGS_PORT`. В образе
-уже выставлен `ONESMCP_EMBEDDINGS_AUTO_DOWNLOAD=0`, то есть модели должны быть
-скачаны заранее. Если нужно скачивать при старте, добавьте
-`-e ONESMCP_EMBEDDINGS_AUTO_DOWNLOAD=1`. Образ предназначен только для
-NVIDIA GPU, запуск требует `nvidia-container-toolkit` и `--gpus all`; без
-видеокарты расчёт эмбеддингов запрещён. Для доступа из LAN замените
+выставлен `ONESMCP_EMBEDDINGS_AUTO_DOWNLOAD=1`: при первом старте модели
+скачиваются сами, а если веса уже есть в кэше — повторно не загружаются.
+Ход загрузки видно на титульной странице `/`: процент, имя репозитория и
+объём скачанного; для готовых моделей показывается «уже в кэше». Образ
+предназначен только для NVIDIA GPU, запуск требует `nvidia-container-toolkit`
+и `--gpus all`; без видеокарты расчёт эмбеддингов запрещён. Для доступа из LAN
+замените
 `-p 127.0.0.1:80:80` на `-p 80:80`: эндпоинты без авторизации, поэтому порт
 лучше ограничить фаерволом. Проверка контейнера:
 
@@ -296,7 +302,7 @@ uv run python -m onesmcp_embeddings_linux
 В каталоге `scripts/` есть проверки протокола и сверка с эталоном живой
 службы; эталоны лежат в `tests/fixtures/`.
 
-Версии фиксируются тегами `vX.Y.Z`. Текущая версия — `0.1.3`.
+Версии фиксируются тегами `vX.Y.Z`. Текущая версия — `0.1.4`.
 
 ## Лицензия
 

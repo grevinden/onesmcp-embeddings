@@ -8,7 +8,7 @@ ENV DEBIAN_FRONTEND=noninteractive \
     PATH="/root/.local/bin:$PATH" \
     ONESMCP_EMBEDDINGS_HOST=0.0.0.0 \
     ONESMCP_EMBEDDINGS_PORT=80 \
-    ONESMCP_EMBEDDINGS_AUTO_DOWNLOAD=0
+    ONESMCP_EMBEDDINGS_AUTO_DOWNLOAD=1
 
 RUN apt-get update \
  && apt-get install -y --no-install-recommends \
@@ -26,7 +26,7 @@ RUN uv tool install \
 VOLUME ["/root/.cache/huggingface"]
 EXPOSE 80
 
-HEALTHCHECK --interval=30s --timeout=3s --start-period=180s --retries=3 \
+HEALTHCHECK --interval=30s --timeout=3s --start-period=1800s --retries=3 \
   CMD ["python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:80/health', timeout=2)"]
 
 CMD ["onesmcp-embeddings-linux"]
