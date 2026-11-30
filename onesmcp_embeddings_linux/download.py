@@ -44,9 +44,18 @@ def main(argv: Sequence[str] | None = None) -> None:
 
     from huggingface_hub import snapshot_download
 
+    from .model_files import snapshot_kwargs
+
     for repo in repos:
-        print(f"скачиваю {repo} в кэш {os.environ.get('HF_HOME', '~/.cache/huggingface')}", flush=True)
-        path = snapshot_download(repo_id=repo)
+        cache = os.environ.get("HF_HOME", "~/.cache/huggingface")
+        filters = snapshot_kwargs(repo)
+        try:
+            path = snapshot_download(repo_id=repo, local_files_only=True, **filters)
+        except Exception:
+            print(f"скачиваю {repo} в кэш {cache}", flush=True)
+            path = snapshot_download(repo_id=repo, **filters)
+        else:
+            print(f"{repo} уже есть в кэше {cache}", flush=True)
         print(f"  готово: {path}", flush=True)
 
 

@@ -76,7 +76,10 @@ def test_prepare_models_reports_progress_and_marks_ready(monkeypatch):
     engine = EmbeddingsEngine(Settings(rerank_mode="off"))
     observed = {}
 
-    def _snapshot(repo_id, *, tqdm_class):
+    def _snapshot(repo_id, *, local_files_only=False, tqdm_class=None, **kwargs):
+        if local_files_only:
+            raise RuntimeError("нет файлов в кэше")
+        observed["kwargs"] = kwargs
         bar = tqdm_class(total=200, initial=0, disable=True)
         bar.update(100)
         observed["during"] = engine.download_status()[0]
@@ -88,25 +91,43 @@ def test_prepare_models_reports_progress_and_marks_ready(monkeypatch):
 
     assert observed["during"]["status"] == "downloading"
     assert observed["during"]["percent"] == 50.0
+    assert "onnx/*" in observed["kwargs"]["ignore_patterns"]
     status = engine.download_status()[0]
     assert status["status"] == "ready"
     assert status["percent"] == 100.0
     assert status["cached"] is False
+    assert status["downloaded"] == 100
     assert status["repo"] == engine.settings.model
     assert "download" in engine.snapshot()
 
 
-def test_prepare_models_marks_already_cached(monkeypatch):
+def test_prepare_models_uses_local_cache_without_downloading(monkeypatch):
     engine = EmbeddingsEngine(Settings(rerank_mode="off"))
+    calls = []
 
-    monkeypatch.setattr(
-        "huggingface_hub.snapshot_download",
-        lambda repo_id, **kwargs: "/cache/" + repo_id,
-        raising=False,
-    )
+    def _snapshot(repo_id, *, local_files_only=False, **kwargs):
+        calls.append((repo_id, local_files_only, kwargs))
+        return "/cache/" + repo_id
+
+    monkeypatch.setattr("huggingface_hub.snapshot_download", _snapshot, raising=False)
 
     engine.prepare_models()
 
+    assert len(calls) == 1
+    assert calls[0][1] is True
     status = engine.download_status()[0]
     assert status["status"] == "ready"
     assert status["cached"] is True
+
+
+def test_late_progress_does_not_reset_ready():
+    engine = EmbeddingsEngine(Settings(rerank_mode="off"))
+    repo = engine.settings.model
+    engine._set_download(repo, status="ready", percent=100.0, cached=False, path="/cache")
+
+    engine._report_download(repo, 400, 200)
+
+    status = engine.download_status()[0]
+    assert status["status"] == "ready"
+    assert status["downloaded"] == 0
+    assert status["percent"] == 100.0

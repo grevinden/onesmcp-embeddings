@@ -44,7 +44,7 @@ uv, установленный как snap (`/snap/bin/uv`, `/snap/bin/uvx`).
 Разовый запуск:
 
 ```bash
-uvx --from git+https://github.com/grevinden/onesmcp-embeddings@v0.1.4 \
+uvx --from git+https://github.com/grevinden/onesmcp-embeddings@v0.1.5 \
     onesmcp-embeddings-linux
 ```
 
@@ -52,19 +52,21 @@ uvx --from git+https://github.com/grevinden/onesmcp-embeddings@v0.1.4 \
 видит процесс как часть юнита, и логи попадают в `journalctl --user -u`:
 
 ```bash
-uv tool install --from git+https://github.com/grevinden/onesmcp-embeddings@v0.1.4 \
+uv tool install --from git+https://github.com/grevinden/onesmcp-embeddings@v0.1.5 \
     onesmcp-embeddings-linux
 ```
 
 При первом запуске служба сама скачает обе модели в `$HF_HOME`
-(по умолчанию `~/.cache/huggingface`) и напишет в лог, куда именно. Если веса
-уже есть, скачивание можно отключить переменной
-`ONESMCP_EMBEDDINGS_AUTO_DOWNLOAD=0`.
+(по умолчанию `~/.cache/huggingface`) и напишет в лог, куда именно. Скачиваются
+только файлы, нужные FlagEmbedding и реранкеру: ONNX-дубликат `bge-m3`
+(~2.27 ГБ) и картинки из репозиториев не загружаются. Если полный набор файлов
+уже есть в кэше, служба берёт его оттуда без повторного скачивания. Все скачивания
+можно отключить переменной `ONESMCP_EMBEDDINGS_AUTO_DOWNLOAD=0`.
 
 Если хочется скачать заранее и видеть прогресс в терминале:
 
 ```bash
-uvx --from git+https://github.com/grevinden/onesmcp-embeddings@v0.1.4 \
+uvx --from git+https://github.com/grevinden/onesmcp-embeddings@v0.1.5 \
     onesmcp-embeddings-download-models
 ```
 
@@ -141,12 +143,64 @@ curl -s -X POST http://127.0.0.1:60174/v1/embeddings \
 
 Действуют те же пределы: 2048 текстов на запрос и 2048 байт на текст.
 
+## Параметры моделей для клиентов
+
+Когда клиент при настройке спрашивает параметры модели, используйте эту
+шпаргалку. В колонке «Псевдонимы» собраны имена, под которыми тот же параметр
+может встречаться в разных клиентах. Часть параметров задаётся на сервере и
+не меняется запросом.
+
+**Минимальный набор для OpenAI-совместимого клиента:**
+
+| Параметр | Значение |
+| --- | --- |
+| `base_url` | `http://192.168.1.99:60174/v1` |
+| `api_key` | `not-needed` — любая непустая строка, сервер её не проверяет |
+| `model` | `BAAI/bge-m3` |
+| `dimensions` | `1024`, если клиент обязательно требует это поле |
+| `context_length` / `max_tokens` | `512` — фактический предел этой службы |
+| `encoding_format` | `float` |
+
+### Что передаёт клиент
+
+| Каноническое имя | Псевдонимы | Значение или поведение |
+| --- | --- | --- |
+| `base_url` | `api_base`, `endpoint`, `url`, `api_url` | OpenAI-совместимый API: `http://192.168.1.99:60174/v1`. Собственные маршруты (`/encode`, `/encode_hybrid`, `/rerank`) работают без `/v1`. |
+| `api_key` | `token`, `Authorization`, `api_token` | Любая непустая строка, например `not-needed`. Ключ не проверяется, но большинство клиентов требуют его наличия. |
+| `model` | `model_id`, `model_name`, `embedding_model`, `engine`, `deployment` | Для эмбеддингов — `BAAI/bge-m3`, для реранкера — `BAAI/bge-reranker-v2-m3`. В `/v1/embeddings` поле `model` не проверяется и не влияет на результат: в ответе всё равно возвращается фактически загруженная модель. `/v1/models` отдаёт оба идентификатора. |
+| `input` | `texts`, `text`, `documents`, `sentences`, `queries`, `inputs` | В `/v1/embeddings` — строка или массив строк. В собственных маршрутах — поле `texts` (массив). Не более 2048 текстов и 2048 байт на текст. |
+| `dimensions` | `dim`, `d`, `embedding_dim`, `embedding_dimensions`, `vector_size`, `size`, `output_dim`, `n_dims`, `truncate_dim` | Размер плотного вектора — **1024**, фиксирован. Если клиент передаёт `dimensions`, поле игнорируется: урезать вектор нельзя. У sparse-части из `/encode_hybrid` длина переменная (`sparse_indices` + `sparse_values`). |
+| `encoding_format` | `format`, `response_format` | `float` (по умолчанию) или `base64`. `base64` — те же float32 в little-endian. Собственные маршруты всегда возвращают числа JSON. |
+| `batch_size` | `batch`, `chunk_size` | В `/encode` и `/encode_hybrid` — положительное целое, по умолчанию `64`. В `/v1/embeddings` жёстко равно `64`, клиентское значение игнорируется. У реранкера батч задаётся на сервере. |
+| `bulk` | `is_bulk`, `indexing`, `mode` | Только в собственных маршрутах: `true` (по умолчанию) — длинная индексация, `false` — быстрый поиск. В `/v1/embeddings` всегда `false`. Влияет на очередь, не на вектора. |
+| `task` | `input_type`, `type`, `purpose`, `query/document` | Не поддерживается. Служба не различает запрос и документ и не добавляет префиксы. Оставьте значение по умолчанию или не передавайте поле. |
+| `normalize` | `normalize_embeddings`, `l2_normalize` | Плотные вектора уже L2-нормализованы движком FlagEmbedding. Повторно нормализовать не нужно; косинусная близость равна скалярному произведению. Клиентское поле ни на что не влияет. |
+| `metric` | `distance`, `similarity`, `similarity_metric` | Служба возвращает вектора, а не результаты поиска. Для сравнения используйте `cosine` (эквивалентно `dot` для нормализованных векторов). Другие метрики сервер не считает. |
+| `timeout` | `request_timeout`, `read_timeout` | Рекомендуется от 60 секунд: первая загрузка моделей на GPU может занять несколько минут. При занятой модели приходят `503` с кодом `warming_up`, `indexing` или `search` — клиент должен повторить запрос. |
+| `concurrency` | `max_concurrency`, `parallel`, `workers` | Фактически один расчёт на GPU одновременно. Параллельные запросы могут получить `503` и требуют повтора. Для массовой индексации используйте `bulk=true` и очередь на стороне клиента. |
+
+### Что задаётся на сервере
+
+| Параметр | Псевдонимы | Наше значение |
+| --- | --- | --- |
+| `max_tokens` (эмбеддинги) | `max_length`, `max_seq_len`, `n_ctx`, `context_length`, `max_input_tokens` | `512` (`MCP_EMBEDDINGS_MAX_TOKENS`). У модели нативно `max_position_embeddings=8194`, но служба обрезает тексты до 512 токенов. Запросом изменить нельзя. |
+| `max_length` (реранкер) | `rerank_max_length`, `max_seq_len`, `context_length` | `1024` на пару «запрос + документ» (`MCP_EMBEDDINGS_RERANK_MAX_LENGTH`). |
+| `device` | `accelerator`, `runtime`, `gpu` | `auto` → `cuda`, если видеокарта доступна. CPU используется только при явной настройке и разрешении заголовком `x-onesmcp-compute-processor`. |
+| `dtype` | `precision`, `fp16`, `half`, `compute_dtype` | `fp16` на CUDA, `fp32` на CPU (`MCP_EMBEDDINGS_FP16`). |
+| `pooling` | `pooling_method` | `cls` — фиксировано в FlagEmbedding. |
+| `query_instruction` | `instruction`, `prefix`, `query_prefix` | Пусто. Модель не ждёт префикса вида «Represent this sentence…»; добавление префикса испортит совместимость векторов. |
+| `rerank_model` | `reranker`, `cross_encoder` | `BAAI/bge-reranker-v2-m3`, режим `auto` (только на CUDA), `on` или `off` (`MCP_EMBEDDINGS_RERANK_MODE`). Выбрать реранкер запросом нельзя. |
+| `sparse` | `return_sparse`, `hybrid`, `lexical`, `multi_vector` | Доступно только в `/encode_hybrid`: `dense`, `sparse_indices`, `sparse_values`. В OpenAI-совместимом API отдаётся только плотный вектор. |
+| `colbert` | `return_colbert_vecs`, `multi_vector`, `late_interaction` | Не возвращается. |
+| `top_k` | `score_threshold`, `min_score`, `limit` | Сервер не фильтрует и не сортирует: `/rerank` возвращает score от `0` до `1` для каждого кандидата. Отбор делайте на стороне клиента. |
+| `language` | `lang`, `locale` | Многоязычная модель, отдельного параметра языка нет. |
+
 ## systemd (пользовательская служба)
 
 Готовый пример лежит в `onesmcp-embeddings.service`. Установка:
 
 ```bash
-uv tool install --from git+https://github.com/grevinden/onesmcp-embeddings@v0.1.4 \
+uv tool install --from git+https://github.com/grevinden/onesmcp-embeddings@v0.1.5 \
     onesmcp-embeddings-linux
 mkdir -p ~/.config/systemd/user
 cp onesmcp-embeddings.service ~/.config/systemd/user/
@@ -237,7 +291,7 @@ docker build -t onesmcp-embeddings:local .
 ```bash
 docker run --rm --gpus all -p 127.0.0.1:80:80 \
   -v "$HOME/.cache/huggingface:/root/.cache/huggingface" \
-  ghcr.io/grevinden/onesmcp-embeddings:0.1.4
+  ghcr.io/grevinden/onesmcp-embeddings:0.1.5
 ```
 
 Внутренний порт можно изменить переменной `ONESMCP_EMBEDDINGS_PORT`. В образе
@@ -302,7 +356,7 @@ uv run python -m onesmcp_embeddings_linux
 В каталоге `scripts/` есть проверки протокола и сверка с эталоном живой
 службы; эталоны лежат в `tests/fixtures/`.
 
-Версии фиксируются тегами `vX.Y.Z`. Текущая версия — `0.1.4`.
+Версии фиксируются тегами `vX.Y.Z`. Текущая версия — `0.1.5`.
 
 ## Лицензия
 

@@ -11,6 +11,7 @@ from dataclasses import dataclass
 from typing import Any, Generator, Iterable
 
 from .config import Settings
+from .model_files import snapshot_kwargs
 from .protocol import (
     CPU_COMPUTE_FORBIDDEN_MESSAGE,
     ENGINE_FAILED_CODE,
@@ -187,6 +188,9 @@ class EmbeddingsEngine:
                     "cached": False,
                 },
             )
+            # Поздние callback'и tqdm не должны перезаписывать итоговый статус.
+            if item["status"] in {"ready", "local", "error"}:
+                return
             item["downloaded"] = max(int(item.get("downloaded", 0)), int(done))
             item["total"] = max(int(item.get("total", 0)), int(total or 0))
             if item["total"] > 0:
@@ -477,9 +481,25 @@ class EmbeddingsEngine:
             return
         for repo in repos:
             log.info("проверяю/скачиваю %s в кэш Hugging Face", repo)
+            filters = snapshot_kwargs(repo)
+            try:
+                path = snapshot_download(repo_id=repo, local_files_only=True, **filters)
+            except Exception:
+                log.debug("в локальном кэше нет полного набора файлов %s", repo, exc_info=True)
+            else:
+                self._set_download(
+                    repo,
+                    status="ready",
+                    percent=100.0,
+                    cached=True,
+                    path=path,
+                    error=None,
+                )
+                log.info("модель %s уже есть в локальном кэше: %s", repo, path)
+                continue
             try:
                 path = snapshot_download(
-                    repo_id=repo, tqdm_class=self._progress_class(repo)
+                    repo_id=repo, tqdm_class=self._progress_class(repo), **filters
                 )
             except Exception as error:
                 log.warning("не удалось подготовить %s: %s", repo, error)
