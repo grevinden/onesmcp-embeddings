@@ -268,7 +268,12 @@ def main() -> None:
     logging.basicConfig(level=level, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     settings = Settings()
     server, engine = build_server(settings)
-    threading.Thread(target=engine.warm_up, name="warm-up", daemon=True).start()
+    threading.Thread(
+        target=engine.warm_up_until_ready,
+        kwargs={"pause": settings.warmup_retry_seconds},
+        name="warm-up",
+        daemon=True,
+    ).start()
     cache = os.environ.get("HF_HOME") or "~/.cache/huggingface"
     log.info("кэш Hugging Face: %s", cache)
     log.info(

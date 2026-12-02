@@ -18,6 +18,17 @@ def _env_bool(name: str, default: bool) -> bool:
     return value.strip().lower() in {"1", "true", "yes", "on"}
 
 
+def _env_float(name: str, default: float) -> float:
+    value = os.environ.get(name)
+    if value is None or value == "":
+        return default
+    try:
+        return float(value)
+    except ValueError:
+        # Опечатка не должна мешать службе подняться: берём умолчание.
+        return default
+
+
 @dataclass(frozen=True)
 class Settings:
     model: str = _env("MCP_EMBEDDINGS_MODEL", "BAAI/bge-m3")
@@ -39,3 +50,8 @@ class Settings:
 
     # Скачивать веса в кэш Hugging Face при первом старте.
     auto_download: bool = _env_bool("ONESMCP_EMBEDDINGS_AUTO_DOWNLOAD", True)
+
+    # Пауза между повторными прогревами после сбоя, секунды (0 — не повторять).
+    warmup_retry_seconds: float = _env_float(
+        "ONESMCP_EMBEDDINGS_WARMUP_RETRY_SECONDS", 30.0
+    )

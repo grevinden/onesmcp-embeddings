@@ -44,7 +44,7 @@ uv, установленный как snap (`/snap/bin/uv`, `/snap/bin/uvx`).
 Разовый запуск:
 
 ```bash
-uvx --from git+https://github.com/grevinden/onesmcp-embeddings@v0.1.6 \
+uvx --from git+https://github.com/grevinden/onesmcp-embeddings@v0.1.7 \
     onesmcp-embeddings-linux
 ```
 
@@ -52,7 +52,7 @@ uvx --from git+https://github.com/grevinden/onesmcp-embeddings@v0.1.6 \
 видит процесс как часть юнита, и логи попадают в `journalctl --user -u`:
 
 ```bash
-uv tool install --from git+https://github.com/grevinden/onesmcp-embeddings@v0.1.6 \
+uv tool install --from git+https://github.com/grevinden/onesmcp-embeddings@v0.1.7 \
     onesmcp-embeddings-linux
 ```
 
@@ -66,7 +66,7 @@ uv tool install --from git+https://github.com/grevinden/onesmcp-embeddings@v0.1.
 Если хочется скачать заранее и видеть прогресс в терминале:
 
 ```bash
-uvx --from git+https://github.com/grevinden/onesmcp-embeddings@v0.1.6 \
+uvx --from git+https://github.com/grevinden/onesmcp-embeddings@v0.1.7 \
     onesmcp-embeddings-download-models
 ```
 
@@ -83,8 +83,10 @@ curl -s -X POST http://127.0.0.1:60174/rerank \
   -d '{"query":"запрос","candidates":[["a","первый текст"],["b","второй текст"]]}'
 ```
 
-`/stats` показывает `model_loaded`, `reranker_loaded`, `device` и
-`model_error`; сразу после старта модель может быть в `warming_up`.
+`/stats` показывает `model_loaded`, `reranker_loaded`, `device`, `model_error`,
+`warmup_attempts` и `warmup_retry_at`; сразу после старта модель может быть в
+`warming_up`. Если прогрев сорвался (сеть, докачка весов), служба повторяет его
+с растущей паузой, а не остаётся холодной до перезапуска.
 
 ## Дашборд
 
@@ -202,7 +204,7 @@ curl -s -X POST http://127.0.0.1:60174/v1/embeddings \
 Готовый пример лежит в `onesmcp-embeddings.service`. Установка:
 
 ```bash
-uv tool install --from git+https://github.com/grevinden/onesmcp-embeddings@v0.1.6 \
+uv tool install --from git+https://github.com/grevinden/onesmcp-embeddings@v0.1.7 \
     onesmcp-embeddings-linux
 mkdir -p ~/.config/systemd/user
 cp onesmcp-embeddings.service ~/.config/systemd/user/
@@ -288,7 +290,7 @@ docker build -t onesmcp-embeddings:local .
 ```bash
 docker run --rm --gpus all -p 127.0.0.1:80:80 \
   -v "$HOME/.cache/huggingface:/root/.cache/huggingface" \
-  ghcr.io/grevinden/onesmcp-embeddings:0.1.6
+  ghcr.io/grevinden/onesmcp-embeddings:0.1.7
 ```
 
 Внутренний порт можно изменить переменной `ONESMCP_EMBEDDINGS_PORT`. В образе
@@ -323,6 +325,7 @@ curl -s http://127.0.0.1/v1/models
 | `MCP_EMBEDDINGS_RERANK_BATCH` | `32` | батч реранкера |
 | `ONESMCP_EMBEDDINGS_HOST` | `127.0.0.1` | адрес слушателя |
 | `ONESMCP_EMBEDDINGS_PORT` | `60174` | порт слушателя |
+| `ONESMCP_EMBEDDINGS_WARMUP_RETRY_SECONDS` | `30` | пауза между повторными прогревами после сбоя; `0` — не повторять |
 | `ONESMCP_GPU_REQUIRED` | `0` | запретить CPU без заголовка `x-onesmcp-compute-processor` |
 | `ONESMCP_COMPUTE_PASS` | `` | объявлено для совместимости, не проверяется |
 | `ONESMCP_COMPUTE_SESSION` | — | не используется: адресат расчёта один |
@@ -355,7 +358,7 @@ uv run python -m onesmcp_embeddings_linux
 В каталоге `scripts/` есть проверки протокола и сверка с эталоном живой
 службы; эталоны лежат в `tests/fixtures/`.
 
-Версии фиксируются тегами `vX.Y.Z`. Текущая версия — `0.1.6`. Она хранится
+Версии фиксируются тегами `vX.Y.Z`. Текущая версия — `0.1.7`. Она хранится
 только в `onesmcp_embeddings_linux/__init__.py`, а `pyproject.toml` читает её
 оттуда через `[tool.hatch.version]`.
 

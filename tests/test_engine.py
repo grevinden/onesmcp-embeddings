@@ -2,7 +2,7 @@ import logging
 
 import pytest
 
-from onesmcp_embeddings_linux.config import Settings
+from onesmcp_embeddings_linux.config import Settings, _env_float
 from onesmcp_embeddings_linux.engine import (
     MODEL_FILES_MISSING_MESSAGE,
     CpuComputeForbidden,
@@ -160,4 +160,84 @@ def test_cpu_forbidden_does_not_mark_reranker_failed():
 
     # Запрет CPU — настройка, а не поломка весов: липкий флаг не ставим.
     assert engine._reranker_failed is False
+
+
+def test_warm_up_retries_until_model_loaded(monkeypatch):
+    engine = EmbeddingsEngine(Settings(rerank_mode="off"))
+    outcomes = [False, False, True]
+    calls: list[int] = []
+
+    def _fake_warm_up() -> bool:
+        calls.append(engine._warmup_attempts)
+        engine._warmup_attempts += 1
+        return outcomes.pop(0)
+
+    monkeypatch.setattr(engine, "warm_up", _fake_warm_up)
+    sleeps: list[float] = []
+    monkeypatch.setattr(
+        "onesmcp_embeddings_linux.engine.time.sleep",
+        lambda seconds: sleeps.append(seconds),
+    )
+
+    engine.warm_up_until_ready(pause=10.0, max_pause=25.0)
+
+    assert len(calls) == 3
+    # Первый заход без паузы, дальше пауза растёт вдвое до верхней границы.
+    assert sleeps == [10.0, 20.0]
+    assert engine._warmup_retry_at is None
+
+
+def test_warm_up_retry_can_be_switched_off(monkeypatch):
+    engine = EmbeddingsEngine(Settings(rerank_mode="off"))
+    calls: list[int] = []
+    monkeypatch.setattr(engine, "warm_up", lambda: calls.append(1) or False)
+    sleeps: list[float] = []
+    monkeypatch.setattr(
+        "onesmcp_embeddings_linux.engine.time.sleep",
+        lambda seconds: sleeps.append(seconds),
+    )
+
+    engine.warm_up_until_ready(pause=0)
+
+    assert calls == [1]
+    assert sleeps == []
+
+
+def test_warm_up_records_preparation_failure_and_survives(monkeypatch):
+    engine = EmbeddingsEngine(Settings(rerank_mode="off"))
+
+    def _broken() -> None:
+        raise RuntimeError("нет сети, local_files_only")
+
+    monkeypatch.setattr(engine, "prepare_models", _broken)
+    monkeypatch.setattr(engine, "encode", lambda *args, **kwargs: [])
+
+    assert engine.warm_up() is False
+    assert engine._warmup_attempts == 1
+    assert "Файлов модели" in (engine._model_error or "")
+
+
+def test_env_float_falls_back_to_default_on_typo(monkeypatch):
+    monkeypatch.setenv("ONESMCP_TEST_FLOAT", "двадцать")
+    assert _env_float("ONESMCP_TEST_FLOAT", 30.0) == 30.0
+    monkeypatch.setenv("ONESMCP_TEST_FLOAT", "3.5")
+    assert _env_float("ONESMCP_TEST_FLOAT", 30.0) == 3.5
+    monkeypatch.delenv("ONESMCP_TEST_FLOAT")
+    assert _env_float("ONESMCP_TEST_FLOAT", 30.0) == 30.0
+
+
+def test_reranker_failure_during_warmup_is_not_sticky(monkeypatch):
+    engine = EmbeddingsEngine(Settings(rerank_mode="on"))
+
+    def _broken(headers=None):
+        raise RuntimeError("веса ещё докачиваются")
+
+    monkeypatch.setattr(engine, "_ensure_reranker", _broken)
+
+    assert engine.rerank_many([], warming=True) == (None, False)
+    # Прогрев — не работа с пользователем: сбой не выключает реранкер навсегда.
+    assert engine._reranker_failed is False
+
+    assert engine.rerank_many([]) == (None, False)
+    assert engine._reranker_failed is True
 

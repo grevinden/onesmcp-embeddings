@@ -34,6 +34,10 @@ MODEL_FILES_MISSING_MESSAGE = (
     "Файлов модели поиска нет в кэше, а скачивать их службе запрещено. "
     "Загрузите модели заранее в HF_HOME и перезапустите службу."
 )
+# Пауза между заходами прогрева: сбой сети или ещё не докачанные веса не должны
+# оставлять службу без модели до перезапуска. Верхняя пауза — пять минут.
+WARMUP_PAUSE_SECONDS = 30.0
+WARMUP_MAX_PAUSE_SECONDS = 300.0
 
 
 class BusyError(RuntimeError):
@@ -145,6 +149,8 @@ class EmbeddingsEngine:
         self._model_used = False
         self._rerank_used = False
         self._model_error: str | None = None
+        self._warmup_attempts = 0
+        self._warmup_retry_at: float | None = None
         self._embedder: Any = None
         self._reranker: _CrossEncoder | None = None
         self._reranker_failed = False
@@ -168,6 +174,8 @@ class EmbeddingsEngine:
             "model_name": self.settings.model,
             "busy_with": self._holder,
             "model_error": self._model_error,
+            "warmup_attempts": self._warmup_attempts,
+            "warmup_retry_at": self._warmup_retry_at,
             "embeddings_busy": None,
             "gpu_memory": self._gpu_memory(),
             "download": self.download_status(),
@@ -451,7 +459,10 @@ class EmbeddingsEngine:
             raise
         except Exception:
             log.exception("не удалось подготовить реранкер")
-            self._reranker_failed = True
+            # Ошибка прогрева не липкая: веса могли ещё докачиваться, и
+            # следующий заход (или первый настоящий запрос) имеет шанс.
+            if not warming:
+                self._reranker_failed = True
             return None, False
         if reranker is None:
             return None, False
@@ -474,7 +485,8 @@ class EmbeddingsEngine:
                         )
         except FailedError as error:
             log.warning("реранкинг недоступен: %s", error)
-            self._reranker_failed = True
+            if not warming:
+                self._reranker_failed = True
             return None, False
         self._rerank_used = True
         return all_scores, True
@@ -548,12 +560,29 @@ class EmbeddingsEngine:
                 )
                 log.info("модель %s готова: %s", repo, path)
 
-    def warm_up(self) -> None:
-        self.prepare_models()
+    def warm_up(self) -> bool:
+        """Один заход прогрева; ``True`` — модель эмбеддингов готова.
+
+        Наружу ничего не выпускается: поток прогрева обязан дожить до
+        следующего захода. Иначе разовый сбой сети или докачки весов оставляет
+        службу без модели до ручного перезапуска — а клиент, который ждёт
+        ``model_loaded: true``, перестаёт присылать запросы вовсе.
+        """
+        self._warmup_attempts += 1
+        self._warmup_retry_at = None
         try:
-            self.encode(["прогрев"], batch_size=1, bulk=False, headers={}, warming=True)
-        except Exception:
-            log.exception("прогрев модели эмбеддингов не удался")
+            self.prepare_models()
+        except Exception as error:
+            # Причина видна в /stats: иначе служба молча стояла бы холодной.
+            self._model_error = _explain(error)
+            log.exception("подготовка моделей не удалась")
+        else:
+            try:
+                self.encode(
+                    ["прогрев"], batch_size=1, bulk=False, headers={}, warming=True
+                )
+            except Exception:
+                log.exception("прогрев модели эмбеддингов не удался")
         try:
             reranker = self._ensure_reranker({})
         except CpuComputeForbidden:
@@ -570,6 +599,30 @@ class EmbeddingsEngine:
                     )
                 except Exception:
                     log.exception("прогрев реранкера не удался")
+        return self._model_used
+
+    def warm_up_until_ready(
+        self,
+        *,
+        pause: float = WARMUP_PAUSE_SECONDS,
+        max_pause: float = WARMUP_MAX_PAUSE_SECONDS,
+    ) -> None:
+        """Греть модель, пока она не поднимется; ``pause <= 0`` — один заход."""
+        if self.warm_up() or pause <= 0:
+            return
+        delay = pause
+        while True:
+            self._warmup_retry_at = time.time() + delay
+            log.warning(
+                "прогрев не удался, попытка %s; следующая через %.0f с",
+                self._warmup_attempts,
+                delay,
+            )
+            time.sleep(delay)
+            if self.warm_up():
+                break
+            delay = min(max_pause, delay * 2)
+        self._warmup_retry_at = None
 
 
 def _explain(error: BaseException) -> str:
