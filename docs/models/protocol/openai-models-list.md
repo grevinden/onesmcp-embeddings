@@ -39,7 +39,7 @@
 | --- | --- |
 | Повторяющиеся идентификаторы схлопываются в один, порядок первого вхождения сохраняется | [`protocol.py:284`](../../../onesmcp_embeddings_linux/protocol.py:284) |
 | Дополнительные поля готовой карточки-словаря сохраняются, недостающие `object`/`created`/`owned_by` подставляются | [`openai_models_payload`](../../../onesmcp_embeddings_linux/protocol.py:293) |
-| Источник списка — `_model_cards(engine)`: эмбеддер и реранкер с текущими параметрами | [`server.py:64-111`](../../../onesmcp_embeddings_linux/server.py:64) |
+| Источник списка — `_model_cards(engine)`: эмбеддер и реранкер с текущими параметрами | [`server.py:52-98`](../../../onesmcp_embeddings_linux/server.py:52) |
 | `created` идентичен во всех элементах одного ответа | [`protocol.py:276`](../../../onesmcp_embeddings_linux/protocol.py:276) |
 | Форма ответа зафиксирована тестами `test_openai_models_payload_shape` и `test_openai_models_payload_keeps_card_parameters` | [`test_protocol.py:90`](../../../tests/test_protocol.py:90) |
 
@@ -48,7 +48,7 @@
 1. Клиент шлёт `GET /v1/models` без тела и без заголовка авторизации ([`server.py:79`](../../../onesmcp_embeddings_linux/server.py:79)).
 2. [`do_GET`](../../../onesmcp_embeddings_linux/server.py:55) сопоставляет точный путь; другие пути — плоский 404 ([`server.py:87-88`](../../../onesmcp_embeddings_linux/server.py:87)).
 3. Сервер читает `self.engine.settings` и [`model_parameters()`](../engine/engine-snapshot.md) — значения из [`Settings`](../config-runtime/settings.md) и фактическое устройство, без обращения к весам и кэшу Hugging Face.
-4. [`_model_cards`](../../../onesmcp_embeddings_linux/server.py:64) собирает карточки с `role`, `context_length`, `dimensions`, `device`, `fp16` и `parameters`; [`openai_models_payload`](../../../onesmcp_embeddings_linux/protocol.py:293) один раз вычисляет `created`, дополняет недостающие поля и дедуплицирует список.
+4. [`_model_cards`](../../../onesmcp_embeddings_linux/server.py:52) собирает карточки с `role`, `context_length`, `dimensions`, `device`, `fp16` и `parameters`; [`openai_models_payload`](../../../onesmcp_embeddings_linux/protocol.py:293) один раз вычисляет `created`, дополняет недостающие поля и дедуплицирует список.
 5. [`send_json`](../../../onesmcp_embeddings_linux/protocol.py:63) отдаёт `200` c `application/json`.
 6. Ответ не кэшируется на сервере: при изменении `ONESMCP_EMBEDDINGS_MODEL`/`ONESMCP_EMBEDDINGS_RERANK_MODEL` и перезапуске список меняется.
 
