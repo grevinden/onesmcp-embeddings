@@ -4,7 +4,7 @@
 
 ## Назначение
 
-Десять ключей, описывающих движок «здесь и сейчас»: загружены ли модели, чем занят замок, какая VRAM и как идёт скачивание весов. Это не dataclass, а dict, собираемый на каждый вызов [`snapshot()`](../../../onesmcp_embeddings_linux/engine.py:143) — единый источник правды для readiness-проб, дашборда и `/metrics`. Контракт исторически унаследован от MCP-службы: поля `tools` и `embeddings_busy` — его окаменелости.
+Набор ключей, описывающих движок «здесь и сейчас»: загружены ли модели, чем занят замок, какая VRAM и как идёт скачивание весов. Это не dataclass, а dict, собираемый на каждый вызов [`snapshot()`](../../../onesmcp_embeddings_linux/engine.py:143) — единый источник правды для readiness-проб, дашборда и `/metrics`. Контракт исторически унаследован от MCP-службы: поля `tools` и `embeddings_busy` — его окаменелости.
 
 ## Область применения
 
@@ -19,6 +19,9 @@
 | [`reranker_loaded`](../../../onesmcp_embeddings_linux/engine.py:147) | `bool` | всегда | `False` | `False` / `True` | ставится один раз | хотя бы один успешный `rerank_many` ([`:448`](../../../onesmcp_embeddings_linux/engine.py:448)) |
 | [`device`](../../../onesmcp_embeddings_linux/engine.py:148) | `str` | всегда | `settings.device` | `cuda` / `cpu` / исходное `auto` | до загрузки моделей показывает конфигурацию, после — факт ([`:334`](../../../onesmcp_embeddings_linux/engine.py:334)) | где физически считается |
 | [`model_name`](../../../onesmcp_embeddings_linux/engine.py:149) | `str` | всегда | `settings.model` | HF repo id | константа процесса | какая dense-модель заявлена |
+| [`model_parameters`](../../../onesmcp_embeddings_linux/engine.py:163) | `dict` | всегда | [`model_parameters()`](../../../onesmcp_embeddings_linux/engine.py:163) | `model`, `device`, `context_length`, `embedding_dimensions`, `fp16`, `reranker`, `rerank_mode`, `rerank_max_length`, `rerank_batch` | устройство и FP16 отражают факт загрузки | текущие параметры расчёта для дашборда и `/v1/models` |
+| [`warmup_attempts`](../../../onesmcp_embeddings_linux/engine.py:152) | `int` | всегда | `0` | ≥ 0 | растёт при каждом заходе прогрева | сколько раз служба пыталась поднять модели |
+| [`warmup_retry_at`](../../../onesmcp_embeddings_linux/engine.py:153) | `float \| None` | всегда | `None` | unix-время / `None` | `None`, пока прогрев идёт или уже успешен | когда будет следующая попытка после сбоя |
 | [`busy_with`](../../../onesmcp_embeddings_linux/engine.py:150) | `str \| None` | всегда | `None` | `warming_up` / `indexing` / `search` / `None` | читается без замка — может устареть на миллисекунды | holder замка вычислений ([`busy-error.md`](./busy-error.md)) |
 | [`model_error`](../../../onesmcp_embeddings_linux/engine.py:151) | `str \| None` | всегда | `None` | текст [`_explain`](../../../onesmcp_embeddings_linux/engine.py:541) | очищается следующим успехом ([`:379`](../../../onesmcp_embeddings_linux/engine.py:379)) | последняя ошибка эмбеддера; кросс-энкодер её не пишет (`marks_model=False`) |
 | [`embeddings_busy`](../../../onesmcp_embeddings_linux/engine.py:152) | `None` | всегда | `None` | только `None` | никогда не заполняется | зарезервировано — не использовать |

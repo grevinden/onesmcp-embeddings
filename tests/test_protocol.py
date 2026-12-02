@@ -95,6 +95,24 @@ def test_openai_models_payload_shape():
     assert all(item["owned_by"] == "onesmcp-embeddings" for item in payload["data"])
 
 
+def test_openai_models_payload_keeps_card_parameters():
+    payload = openai_models_payload(
+        [
+            {"id": "embed", "context_length": 8192, "dimensions": 1024},
+            {"id": "embed", "role": "дубликат"},
+            "rerank",
+        ]
+    )
+
+    assert [item["id"] for item in payload["data"]] == ["embed", "rerank"]
+    first = payload["data"][0]
+    assert first["context_length"] == 8192
+    assert first["dimensions"] == 1024
+    assert first["object"] == "model"
+    assert first["owned_by"] == "onesmcp-embeddings"
+    assert first["created"] == payload["data"][1]["created"]
+
+
 def test_processor_allowed():
     assert processor_allowed(_Headers({"x-onesmcp-compute-processor": "1"})) is True
     assert processor_allowed(_Headers({})) is False

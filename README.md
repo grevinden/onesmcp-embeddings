@@ -44,7 +44,7 @@ uv, установленный как snap (`/snap/bin/uv`, `/snap/bin/uvx`).
 Разовый запуск:
 
 ```bash
-uvx --from git+https://github.com/grevinden/onesmcp-embeddings@v0.1.7 \
+uvx --from git+https://github.com/grevinden/onesmcp-embeddings@v0.1.8 \
     onesmcp-embeddings-linux
 ```
 
@@ -52,7 +52,7 @@ uvx --from git+https://github.com/grevinden/onesmcp-embeddings@v0.1.7 \
 видит процесс как часть юнита, и логи попадают в `journalctl --user -u`:
 
 ```bash
-uv tool install --from git+https://github.com/grevinden/onesmcp-embeddings@v0.1.7 \
+uv tool install --from git+https://github.com/grevinden/onesmcp-embeddings@v0.1.8 \
     onesmcp-embeddings-linux
 ```
 
@@ -66,7 +66,7 @@ uv tool install --from git+https://github.com/grevinden/onesmcp-embeddings@v0.1.
 Если хочется скачать заранее и видеть прогресс в терминале:
 
 ```bash
-uvx --from git+https://github.com/grevinden/onesmcp-embeddings@v0.1.7 \
+uvx --from git+https://github.com/grevinden/onesmcp-embeddings@v0.1.8 \
     onesmcp-embeddings-download-models
 ```
 
@@ -93,6 +93,10 @@ curl -s -X POST http://127.0.0.1:60174/rerank \
 Главная страница `http://127.0.0.1:60174/` показывает текущее состояние:
 загружена ли модель и реранкер, устройство, занят ли движок, ошибки модели,
 число запросов и ошибок, средний отклик и p95, использование видеопамяти.
+Отдельная панель «Параметры модели» показывает, с чем служба работает сейчас:
+модель, устройство, контекст в токенах, размерность вектора, FP16, реранкер и
+его длину пары/батч. Эти же значения отдаёт `model_parameters` в `/stats` и
+`/metrics`, поэтому панель не расходится с API.
 Если модели ещё скачиваются, вверху показывается прогресс по каждому
 репозиторию (процент и объём), а в статусе — «загрузка моделей N%». Для вес,
 уже имеющихся в кэше, показывается «уже в кэше». График загруженности
@@ -133,6 +137,12 @@ curl -s -X POST http://127.0.0.1:60174/v1/embeddings \
   -d '{"model":"BAAI/bge-m3","input":["первый текст","второй текст"]}'
 ```
 
+Ответ `GET /v1/models` содержит не только идентификаторы: у каждой карточки есть
+`context_length` (8192 у эмбеддера, 1024 у реранкера), `dimensions` (1024),
+`device`, `fp16`, `role` (`embedding` или `reranker`) и вложенный `parameters`.
+Значения те же, что в `model_parameters` у `/stats`: клиент видит фактические
+параметры службы, а не догадывается о них.
+
 Поддерживаются `input` строкой или массивом строк, `encoding_format=float`
 (по умолчанию) и `base64`. Поле `model` в запросе не проверяется: в ответе
 возвращается фактически загруженная модель. В `usage.prompt_tokens` и
@@ -144,8 +154,10 @@ curl -s -X POST http://127.0.0.1:60174/v1/embeddings \
 ```
 
 Действуют те же пределы: 2048 текстов на запрос и 8 МиБ на тело. Отдельного
-лимита на длину текста нет: текст сверх `MCP_EMBEDDINGS_MAX_TOKENS` (512)
-токенизатор обрезает — это поведение bge-m3.
+лимита на длину текста нет: текст сверх `MCP_EMBEDDINGS_MAX_TOKENS` (8192)
+токенизатор обрезает — это предел `model_max_length` у bge-m3. Память GPU растёт
+с длиной входа, поэтому для текстов близко к пределу уменьшайте `batch_size`:
+служба не пересчитывает батч сама и не дробит его по токенам.
 
 ## Параметры моделей для клиентов
 
@@ -162,7 +174,7 @@ curl -s -X POST http://127.0.0.1:60174/v1/embeddings \
 | `api_key` | `not-needed` — любая непустая строка, сервер её не проверяет |
 | `model` | `BAAI/bge-m3` |
 | `dimensions` | `1024`, если клиент обязательно требует это поле |
-| `context_length` / `max_tokens` | `512` — фактический предел этой службы |
+| `context_length` / `max_tokens` | `8192` — фактический предел этой службы |
 | `encoding_format` | `float` |
 
 ### Что передаёт клиент
@@ -187,7 +199,7 @@ curl -s -X POST http://127.0.0.1:60174/v1/embeddings \
 
 | Параметр | Псевдонимы | Наше значение |
 | --- | --- | --- |
-| `max_tokens` (эмбеддинги) | `max_length`, `max_seq_len`, `n_ctx`, `context_length`, `max_input_tokens` | `512` (`MCP_EMBEDDINGS_MAX_TOKENS`). У модели нативно `max_position_embeddings=8194`, но служба обрезает тексты до 512 токенов. Запросом изменить нельзя. |
+| `max_tokens` (эмбеддинги) | `max_length`, `max_seq_len`, `n_ctx`, `context_length`, `max_input_tokens` | `8192` (`MCP_EMBEDDINGS_MAX_TOKENS`). Токенизатор bge-m3 объявляет `model_max_length=8192` (позиционных эмбеддингов 8194), и служба по умолчанию использует этот предел. Запросом изменить нельзя. |
 | `max_length` (реранкер) | `rerank_max_length`, `max_seq_len`, `context_length` | `1024` на пару «запрос + документ» (`MCP_EMBEDDINGS_RERANK_MAX_LENGTH`). |
 | `device` | `accelerator`, `runtime`, `gpu` | `auto` → `cuda`, если видеокарта доступна. CPU используется только при явной настройке и разрешении заголовком `x-onesmcp-compute-processor`. |
 | `dtype` | `precision`, `fp16`, `half`, `compute_dtype` | `fp16` на CUDA, `fp32` на CPU (`MCP_EMBEDDINGS_FP16`). |
@@ -204,7 +216,7 @@ curl -s -X POST http://127.0.0.1:60174/v1/embeddings \
 Готовый пример лежит в `onesmcp-embeddings.service`. Установка:
 
 ```bash
-uv tool install --from git+https://github.com/grevinden/onesmcp-embeddings@v0.1.7 \
+uv tool install --from git+https://github.com/grevinden/onesmcp-embeddings@v0.1.8 \
     onesmcp-embeddings-linux
 mkdir -p ~/.config/systemd/user
 cp onesmcp-embeddings.service ~/.config/systemd/user/
@@ -290,7 +302,7 @@ docker build -t onesmcp-embeddings:local .
 ```bash
 docker run --rm --gpus all -p 127.0.0.1:80:80 \
   -v "$HOME/.cache/huggingface:/root/.cache/huggingface" \
-  ghcr.io/grevinden/onesmcp-embeddings:0.1.7
+  ghcr.io/grevinden/onesmcp-embeddings:0.1.8
 ```
 
 Внутренний порт можно изменить переменной `ONESMCP_EMBEDDINGS_PORT`. В образе
@@ -318,7 +330,7 @@ curl -s http://127.0.0.1/v1/models
 | `MCP_EMBEDDINGS_MODEL` | `BAAI/bge-m3` | модель эмбеддингов |
 | `MCP_EMBEDDINGS_DEVICE` | `auto` | `auto`, `cuda`, `cpu` |
 | `MCP_EMBEDDINGS_FP16` | `1` | fp16 на CUDA; на CPU всегда fp32 |
-| `MCP_EMBEDDINGS_MAX_TOKENS` | `512` | предел длины текста |
+| `MCP_EMBEDDINGS_MAX_TOKENS` | `8192` | предел длины текста (максимум токенизатора bge-m3) |
 | `MCP_EMBEDDINGS_RERANK_MODEL` | `BAAI/bge-reranker-v2-m3` | модель реранкера |
 | `MCP_EMBEDDINGS_RERANK_MODE` | `auto` | `auto` — только на CUDA, `on`, `off` |
 | `MCP_EMBEDDINGS_RERANK_MAX_LENGTH` | `1024` | длина пары для реранкера |
@@ -340,7 +352,7 @@ export ONESMCP_EMBEDDINGS_AUTO_DOWNLOAD=0
 ## Ограничения протокола
 
 - не более 2048 текстов на запрос; тело запроса — до 8 МиБ;
-- отдельного лимита на длину текста нет: длиннее `max_tokens` (512) токенизатор обрезает;
+- отдельного лимита на длину текста нет: длиннее `max_tokens` (8192) токенизатор обрезает;
 - `gzip` разбирается только для `/rerank`;
 - при занятой модели ответ `503` с кодом `warming_up`, `indexing` или `search`
   (если держатель неизвестен — `busy`) и заголовком `Retry-After`;
@@ -358,7 +370,7 @@ uv run python -m onesmcp_embeddings_linux
 В каталоге `scripts/` есть проверки протокола и сверка с эталоном живой
 службы; эталоны лежат в `tests/fixtures/`.
 
-Версии фиксируются тегами `vX.Y.Z`. Текущая версия — `0.1.7`. Она хранится
+Версии фиксируются тегами `vX.Y.Z`. Текущая версия — `0.1.8`. Она хранится
 только в `onesmcp_embeddings_linux/__init__.py`, а `pyproject.toml` читает её
 оттуда через `[tool.hatch.version]`.
 

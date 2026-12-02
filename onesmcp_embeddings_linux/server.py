@@ -49,6 +49,55 @@ def _busy(error: BusyError) -> tuple[dict[str, Any], dict[str, str]]:
     return body, {"Retry-After": str(retry)}
 
 
+def _model_cards(engine: EmbeddingsEngine) -> list[dict[str, Any]]:
+    """Карточки /v1/models с текущими параметрами расчёта.
+
+    Служба отдаёт не только ``id``, но и то, с чем она работает сейчас:
+    контекст, размерность, устройство, FP16 и параметры реранкера. Клиент,
+    который спрашивает параметры модели, получает их без чтения логов.
+    """
+    params = engine.model_parameters()
+    settings = engine.settings
+    cards: list[dict[str, Any]] = [
+        {
+            "id": settings.model,
+            "role": "embedding",
+            "context_length": params["context_length"],
+            "max_tokens": params["context_length"],
+            "dimensions": params["embedding_dimensions"],
+            "device": params["device"],
+            "fp16": params["fp16"],
+            "parameters": {
+                "model": settings.model,
+                "context_length": params["context_length"],
+                "max_tokens": params["context_length"],
+                "dimensions": params["embedding_dimensions"],
+                "embedding_dimensions": params["embedding_dimensions"],
+                "device": params["device"],
+                "fp16": params["fp16"],
+            },
+        }
+    ]
+    reranker: dict[str, Any] = {
+        "id": settings.rerank_model,
+        "role": "reranker",
+        "enabled": params["rerank_mode"] != "off",
+        "context_length": params["rerank_max_length"],
+        "device": params["device"],
+        "fp16": params["fp16"],
+        "parameters": {
+            "model": settings.rerank_model,
+            "context_length": params["rerank_max_length"],
+            "device": params["device"],
+            "fp16": params["fp16"],
+            "rerank_mode": params["rerank_mode"],
+            "rerank_batch": params["rerank_batch"],
+        },
+    }
+    cards.append(reranker)
+    return cards
+
+
 class _Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     engine: EmbeddingsEngine
@@ -93,13 +142,7 @@ class _Handler(BaseHTTPRequestHandler):
         elif parsed.path == "/health":
             send_json(self, 200, {"ok": True})
         elif parsed.path == "/v1/models":
-            send_json(
-                self,
-                200,
-                openai_models_payload(
-                    [self.engine.settings.model, self.engine.settings.rerank_model]
-                ),
-            )
+            send_json(self, 200, openai_models_payload(_model_cards(self.engine)))
         else:
             send_json(self, 404, {"error": "не найдено"})
 

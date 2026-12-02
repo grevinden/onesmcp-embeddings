@@ -5,6 +5,11 @@ from __future__ import annotations
 import os
 from dataclasses import dataclass
 
+# Токенизатор BAAI/bge-m3 объявляет model_max_length=8192 (позиционных
+# эмбеддингов 8194). Это предел контекста модели, он же — значение по умолчанию:
+# меньшее значение молча обрезало бы длинные документы.
+EMBEDDING_MAX_TOKENS = 8192
+
 
 def _env(name: str, default: str) -> str:
     value = os.environ.get(name)
@@ -33,7 +38,9 @@ def _env_float(name: str, default: float) -> float:
 class Settings:
     model: str = _env("MCP_EMBEDDINGS_MODEL", "BAAI/bge-m3")
     device: str = _env("MCP_EMBEDDINGS_DEVICE", "auto").lower()
-    max_tokens: int = int(_env("MCP_EMBEDDINGS_MAX_TOKENS", "512"))
+    max_tokens: int = int(
+        _env("MCP_EMBEDDINGS_MAX_TOKENS", str(EMBEDDING_MAX_TOKENS))
+    )
     fp16: bool = _env_bool("MCP_EMBEDDINGS_FP16", True)
 
     rerank_model: str = _env("MCP_EMBEDDINGS_RERANK_MODEL", "BAAI/bge-reranker-v2-m3")

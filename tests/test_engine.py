@@ -2,7 +2,7 @@ import logging
 
 import pytest
 
-from onesmcp_embeddings_linux.config import Settings, _env_float
+from onesmcp_embeddings_linux.config import EMBEDDING_MAX_TOKENS, Settings, _env_float
 from onesmcp_embeddings_linux.engine import (
     MODEL_FILES_MISSING_MESSAGE,
     CpuComputeForbidden,
@@ -77,6 +77,34 @@ def test_reranker_failure_is_logged_and_disables_reranker(monkeypatch, caplog):
     assert (scores, available) == (None, False)
     assert engine._reranker_failed is True
     assert "не удалось подготовить реранкер" in caplog.text
+
+
+def test_snapshot_reports_current_model_parameters():
+    engine = EmbeddingsEngine(Settings(rerank_mode="off"))
+
+    params = engine.snapshot()["model_parameters"]
+
+    assert params["model"] == "BAAI/bge-m3"
+    assert params["context_length"] == 8192
+    assert params["embedding_dimensions"] == 1024
+    assert params["reranker"] is None
+    assert params["rerank_mode"] == "off"
+
+
+def test_default_context_matches_tokenizer_maximum():
+    assert EMBEDDING_MAX_TOKENS == 8192
+    # Без переопределения окружения служба берёт предел токенизатора, а не
+    # прежние 512 токенов: длинные документы больше не обрезаются молча.
+    assert Settings().max_tokens == EMBEDDING_MAX_TOKENS
+
+
+def test_model_parameters_enable_fp16_only_on_cuda():
+    cpu = EmbeddingsEngine(Settings(device="cpu"))
+    cuda = EmbeddingsEngine(Settings(device="cuda"))
+
+    assert cpu.model_parameters()["fp16"] is False
+    assert cuda.model_parameters()["fp16"] is True
+    assert cuda.model_parameters()["reranker"] == "BAAI/bge-reranker-v2-m3"
 
 
 def test_prepare_models_reports_progress_and_marks_ready(monkeypatch):

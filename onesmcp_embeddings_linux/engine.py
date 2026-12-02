@@ -38,6 +38,8 @@ MODEL_FILES_MISSING_MESSAGE = (
 # оставлять службу без модели до перезапуска. Верхняя пауза — пять минут.
 WARMUP_PAUSE_SECONDS = 30.0
 WARMUP_MAX_PAUSE_SECONDS = 300.0
+# Плотный вектор bge-m3 фиксирован: 1024 значения, урезать его нельзя.
+EMBEDDING_DIMENSIONS = 1024
 
 
 class BusyError(RuntimeError):
@@ -160,6 +162,29 @@ class EmbeddingsEngine:
         self._started = time.time()
 
     # ---------- состояние ----------
+    def model_parameters(self) -> dict[str, Any]:
+        """Текущие параметры расчёта: то, с чем служба работает сейчас.
+
+        Значения берутся из неизменяемых ``Settings`` и фактического устройства:
+        после загрузки модели ``device`` уже не ``auto``, а ``cuda``/``cpu``.
+        FP16 эффективен только на CUDA — на CPU модель всегда во float32.
+        """
+        return {
+            "model": self.settings.model,
+            "device": self._device,
+            "context_length": self.settings.max_tokens,
+            "embedding_dimensions": EMBEDDING_DIMENSIONS,
+            "fp16": bool(self.settings.fp16 and self._device.startswith("cuda")),
+            "reranker": (
+                None
+                if self.settings.rerank_mode == "off"
+                else self.settings.rerank_model
+            ),
+            "rerank_mode": self.settings.rerank_mode,
+            "rerank_max_length": self.settings.rerank_max_length,
+            "rerank_batch": self.settings.rerank_batch,
+        }
+
     def snapshot(self) -> dict[str, Any]:
         from . import __version__
 
@@ -176,6 +201,7 @@ class EmbeddingsEngine:
             "model_error": self._model_error,
             "warmup_attempts": self._warmup_attempts,
             "warmup_retry_at": self._warmup_retry_at,
+            "model_parameters": self.model_parameters(),
             "embeddings_busy": None,
             "gpu_memory": self._gpu_memory(),
             "download": self.download_status(),

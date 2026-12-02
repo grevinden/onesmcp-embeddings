@@ -290,17 +290,28 @@ def send_openai_error(
     )
 
 
-def openai_models_payload(models: list[str]) -> dict[str, Any]:
+def openai_models_payload(
+    models: list[str | dict[str, Any]],
+) -> dict[str, Any]:
+    """Собрать OpenAI-список моделей, сохраняя параметры карточек.
+
+    Строка превращается в минимальную карточку, dict — в карточку с
+    дополнительными полями (``context_length``, ``dimensions`` и т.п.).
+    Повторяющиеся ``id`` схлопываются, порядок первого вхождения сохраняется.
+    """
     created = int(time.time())
-    data = [
-        {
-            "id": model,
-            "object": "model",
-            "created": created,
-            "owned_by": "onesmcp-embeddings",
-        }
-        for model in dict.fromkeys(models)
-    ]
+    data: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for item in models:
+        card = {"id": item} if isinstance(item, str) else dict(item)
+        identifier = card.get("id")
+        if not isinstance(identifier, str) or identifier in seen:
+            continue
+        seen.add(identifier)
+        card.setdefault("object", "model")
+        card.setdefault("created", created)
+        card.setdefault("owned_by", "onesmcp-embeddings")
+        data.append(card)
     return {"object": "list", "data": data}
 
 

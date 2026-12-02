@@ -18,7 +18,7 @@
 | --- | --- | --- | --- | --- |
 | [`model`](../../../onesmcp_embeddings_linux/config.py:23) | `str` | `MCP_EMBEDDINGS_MODEL` | `BAAI/bge-m3` | [`_ensure_embedder`](../../../onesmcp_embeddings_linux/engine.py:328), [`_model_repos`](../../../onesmcp_embeddings_linux/engine.py:452), [`/v1/models`](../../../onesmcp_embeddings_linux/server.py:84) |
 | [`device`](../../../onesmcp_embeddings_linux/config.py:24) | `str` (`.lower()`) | `MCP_EMBEDDINGS_DEVICE` | `auto` | [`_resolve_device`](../../../onesmcp_embeddings_linux/engine.py:59) |
-| [`max_tokens`](../../../onesmcp_embeddings_linux/config.py:25) | `int` | `MCP_EMBEDDINGS_MAX_TOKENS` | `512` | `query_max_length`/`passage_max_length` загрузчика ([`engine.py`](../../../onesmcp_embeddings_linux/engine.py:331)) |
+| [`max_tokens`](../../../onesmcp_embeddings_linux/config.py:25) | `int` | `MCP_EMBEDDINGS_MAX_TOKENS` | `8192` (предел токенизатора bge-m3) | `query_max_length`/`passage_max_length` загрузчика ([`engine.py`](../../../onesmcp_embeddings_linux/engine.py:331)) |
 | [`fp16`](../../../onesmcp_embeddings_linux/config.py:26) | `bool` | `MCP_EMBEDDINGS_FP16` | `True` | [`use_fp16`](../../../onesmcp_embeddings_linux/engine.py:326), [`_CrossEncoder`](../../../onesmcp_embeddings_linux/engine.py:350) |
 | [`rerank_model`](../../../onesmcp_embeddings_linux/config.py:28) | `str` | `MCP_EMBEDDINGS_RERANK_MODEL` | `BAAI/bge-reranker-v2-m3` | [`_ensure_reranker`](../../../onesmcp_embeddings_linux/engine.py:348), [`_model_repos`](../../../onesmcp_embeddings_linux/engine.py:453), [`/v1/models`](../../../onesmcp_embeddings_linux/server.py:84) |
 | [`rerank_mode`](../../../onesmcp_embeddings_linux/config.py:29) | `str` (`.lower()`) | `MCP_EMBEDDINGS_RERANK_MODE` | `auto` | [`_ensure_reranker`](../../../onesmcp_embeddings_linux/engine.py:338), [`_model_repos`](../../../onesmcp_embeddings_linux/engine.py:453) |
@@ -29,11 +29,13 @@
 | [`gpu_required`](../../../onesmcp_embeddings_linux/config.py:37) | `bool` | `ONESMCP_GPU_REQUIRED` | `False` | [`_check_cpu`](../../../onesmcp_embeddings_linux/engine.py:308) |
 | [`compute_pass`](../../../onesmcp_embeddings_linux/config.py:38) | `str` | `ONESMCP_COMPUTE_PASS` | `""` | никто — читается из окружения и не используется |
 | [`auto_download`](../../../onesmcp_embeddings_linux/config.py:41) | `bool` | `ONESMCP_EMBEDDINGS_AUTO_DOWNLOAD` | `True` | [`prepare_models`](../../../onesmcp_embeddings_linux/engine.py:457) |
+| [`warmup_retry_seconds`](../../../onesmcp_embeddings_linux/config.py:54) | `float` | `ONESMCP_EMBEDDINGS_WARMUP_RETRY_SECONDS` | `30.0` | начальная пауза [`warm_up_until_ready`](../../../onesmcp_embeddings_linux/engine.py:551); `0` — один заход без повторов |
 
 Правила чтения окружения (реализованы в [`_env` и `_env_bool`](../../../onesmcp_embeddings_linux/config.py:9)):
 
 - [`_env`](../../../onesmcp_embeddings_linux/config.py:9): переменная отсутствует **или пуста** (`""`) → default; иначе — строка как есть.
 - [`_env_bool`](../../../onesmcp_embeddings_linux/config.py:14): отсутствует или пуста → default; иначе `True` только при `{"1", "true", "yes", "on"}` после `strip().lower()`; `false`, `no`, `0`, `off` и любой мусор → `False`.
+- [`_env_float`](../../../onesmcp_embeddings_linux/config.py:21): отсутствует или пуста → default; нечисловое значение → default, чтобы опечатка не мешала службе подняться.
 
 ## Валидация
 

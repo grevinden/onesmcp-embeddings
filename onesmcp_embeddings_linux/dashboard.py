@@ -67,6 +67,12 @@ DASHBOARD_HTML = r"""<!doctype html>
   <div id="error" class="muted" style="margin-top:10px"></div>
 
   <section class="panel">
+    <strong>Параметры модели</strong>
+    <table><thead><tr><th>Параметр</th><th>Значение</th></tr></thead>
+      <tbody id="params"><tr><td colspan="2" class="muted">нет данных</td></tr></tbody></table>
+  </section>
+
+  <section class="panel">
     <div class="toolbar">
       <strong>Загруженность</strong>
       <button data-window="60">1 мин</button>
@@ -98,6 +104,38 @@ DASHBOARD_HTML = r"""<!doctype html>
 
   const fmt = value => value == null ? '—' : String(value);
   const mib = bytes => bytes == null ? '—' : (bytes / 1048576).toFixed(0) + ' MiB';
+  // Порядок и подписи строк «Параметры модели»: ключи приходят из /stats.
+  const paramRows = [
+    ['model', 'Модель'],
+    ['device', 'Устройство'],
+    ['context_length', 'Контекст, токенов'],
+    ['embedding_dimensions', 'Размерность вектора'],
+    ['fp16', 'FP16'],
+    ['reranker', 'Реранкер'],
+    ['rerank_mode', 'Режим реранкера'],
+    ['rerank_max_length', 'Длина пары реранкера'],
+    ['rerank_batch', 'Батч реранкера'],
+  ];
+
+  function renderParams(params) {
+    const body = $('params');
+    body.innerHTML = '';
+    if (!params || !Object.keys(params).length) {
+      body.innerHTML = '<tr><td colspan="2" class="muted">нет данных</td></tr>';
+      return;
+    }
+    for (const [key, label] of paramRows) {
+      if (!(key in params)) continue;
+      const value = params[key];
+      const row = document.createElement('tr');
+      const name = document.createElement('td');
+      name.textContent = label;
+      const val = document.createElement('td');
+      val.textContent = typeof value === 'boolean' ? (value ? 'да' : 'нет') : fmt(value);
+      row.append(name, val);
+      body.appendChild(row);
+    }
+  }
 
   function downloadLabel(item) {
     const percent = Math.round(item.percent || 0);
@@ -161,6 +199,7 @@ DASHBOARD_HTML = r"""<!doctype html>
       status.className = 'pill' + (stats.model_error ? ' bad'
         : (loading || stats.busy_with ? ' warn' : ''));
       renderDownloads(downloads);
+      renderParams(stats.model_parameters);
       $('model').textContent = stats.model_loaded ? 'загружена' : 'нет';
       $('reranker').textContent = stats.reranker_loaded ? 'загружен' : 'нет';
       $('device').textContent = fmt(stats.device);

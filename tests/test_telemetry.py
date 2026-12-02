@@ -62,6 +62,7 @@ def test_dashboard_and_metrics_routes(running_server):
     assert status == 200
     assert "canvas" in page
     assert "/metrics" in page
+    assert "Параметры модели" in page
 
     status, body = _get(running_server, "/dashboard")
     assert status == 200
@@ -70,7 +71,12 @@ def test_dashboard_and_metrics_routes(running_server):
     # Проба моделей дешёвая и в график не идёт: телеметрия остаётся той же.
     status, models = _get(running_server, "/v1/models")
     assert status == 200
-    assert "BAAI/bge-m3" in models
+    cards = json.loads(models)["data"]
+    assert cards[0]["id"] == "BAAI/bge-m3"
+    assert cards[0]["context_length"] == 8192
+    assert cards[0]["dimensions"] == 1024
+    assert cards[0]["parameters"]["embedding_dimensions"] == 1024
+    assert cards[1]["role"] == "reranker"
 
     # Ошибочный запрос попадает в телеметрию, а опросы дашборда — нет.
     request = urllib.request.Request(
