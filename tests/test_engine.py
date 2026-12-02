@@ -3,7 +3,14 @@ import logging
 import pytest
 
 from onesmcp_embeddings_linux.config import Settings
-from onesmcp_embeddings_linux.engine import EmbeddingsEngine, _CrossEncoder
+from onesmcp_embeddings_linux.engine import (
+    MODEL_FILES_MISSING_MESSAGE,
+    CpuComputeForbidden,
+    EmbeddingsEngine,
+    FailedError,
+    _CrossEncoder,
+)
+from onesmcp_embeddings_linux.protocol import MODEL_FILES_MISSING_CODE, RerankGroup
 
 
 class _FakeTokenizer:
@@ -131,3 +138,26 @@ def test_late_progress_does_not_reset_ready():
     assert status["status"] == "ready"
     assert status["downloaded"] == 0
     assert status["percent"] == 100.0
+
+
+def test_missing_weights_get_their_own_error_code():
+    engine = EmbeddingsEngine(Settings(rerank_mode="off"))
+
+    with pytest.raises(FailedError) as error, engine._translated():
+        raise RuntimeError("cannot find cached files (local_files_only)")
+
+    assert error.value.code == MODEL_FILES_MISSING_CODE
+    assert str(error.value) == MODEL_FILES_MISSING_MESSAGE
+
+
+def test_cpu_forbidden_does_not_mark_reranker_failed():
+    engine = EmbeddingsEngine(
+        Settings(device="cpu", gpu_required=True, rerank_mode="on")
+    )
+
+    with pytest.raises(CpuComputeForbidden):
+        engine.rerank_many([RerankGroup("q", [("1", "t")])], headers={})
+
+    # Запрет CPU — настройка, а не поломка весов: липкий флаг не ставим.
+    assert engine._reranker_failed is False
+

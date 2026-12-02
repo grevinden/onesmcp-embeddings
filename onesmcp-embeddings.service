@@ -2,10 +2,14 @@
 # и включите: systemctl --user enable --now onesmcp-embeddings.service
 [Unit]
 Description=one-s-mcp embeddings (Linux GPU)
+# Wants= объявляет зависимость: без него After= сам по себе её не создаёт.
+Wants=network-online.target
 After=network-online.target
 
 [Service]
 Type=simple
+# Необязательный файл окружения: секреты и локальные настройки вне юнита.
+EnvironmentFile=-%h/.config/onesmcp-embeddings.env
 # Для прослушивания всех IPv4-адресов замените на 0.0.0.0 (например, drop-in).
 Environment=ONESMCP_EMBEDDINGS_HOST=127.0.0.1
 Environment=ONESMCP_EMBEDDINGS_PORT=60174
@@ -13,8 +17,10 @@ Environment=MCP_EMBEDDINGS_DEVICE=cuda
 # Если веса уже лежат в кэше Hugging Face, раскомментируйте:
 # Environment=ONESMCP_EMBEDDINGS_AUTO_DOWNLOAD=0
 ExecStart=%h/.local/bin/onesmcp-embeddings-linux
-Restart=on-failure
+# Служба обязана жить: чистый выход — тоже повод поднять её заново.
+Restart=always
 RestartSec=5
+SyslogIdentifier=onesmcp-embeddings
 
 [Install]
 WantedBy=default.target

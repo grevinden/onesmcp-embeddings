@@ -6,7 +6,8 @@ from dataclasses import replace
 import pytest
 
 from onesmcp_embeddings_linux.config import Settings
-from onesmcp_embeddings_linux.server import build_server
+from onesmcp_embeddings_linux.engine import BusyError
+from onesmcp_embeddings_linux.server import _busy, build_server
 from onesmcp_embeddings_linux.telemetry import Telemetry
 
 
@@ -66,6 +67,11 @@ def test_dashboard_and_metrics_routes(running_server):
     assert status == 200
     assert page == body
 
+    # Проба моделей дешёвая и в график не идёт: телеметрия остаётся той же.
+    status, models = _get(running_server, "/v1/models")
+    assert status == 200
+    assert "BAAI/bge-m3" in models
+
     # Ошибочный запрос попадает в телеметрию, а опросы дашборда — нет.
     request = urllib.request.Request(
         f"http://127.0.0.1:{running_server}/encode",
@@ -81,6 +87,17 @@ def test_dashboard_and_metrics_routes(running_server):
     payload = json.loads(body)
 
     assert payload["stats"]["model_loaded"] is False
+    assert payload["stats"]["version"]
     assert payload["telemetry"]["requests"] == 1
     assert payload["telemetry"]["errors"] == 1
     assert payload["telemetry"]["by_route"] == {"/encode": 1}
+
+
+def test_busy_reply_has_code_and_retry_after():
+    body, headers = _busy(BusyError("модель занята"))
+    assert body["code"] == "busy"
+    assert headers == {"Retry-After": "1"}
+
+    body, headers = _busy(BusyError("идёт прогрев", holder="warming_up"))
+    assert body["code"] == "warming_up"
+    assert headers == {"Retry-After": "15"}

@@ -21,8 +21,9 @@ from .config import Settings
 from .dashboard import DASHBOARD_HTML
 from .engine import BusyError, CpuComputeForbidden, EmbeddingsEngine, FailedError
 from .protocol import (
-    ENGINE_FAILED_CODE,
+    BUSY_CODE,
     GPU_REQUIRED_CODE,
+    RETRY_AFTER_SECONDS,
     BadRequest,
     body_json,
     openai_models_payload,
@@ -38,6 +39,14 @@ from .protocol import (
 from .telemetry import Telemetry
 
 log = logging.getLogger("onesmcp_embeddings_linux")
+
+
+def _busy(error: BusyError) -> tuple[dict[str, Any], dict[str, str]]:
+    """Тело и заголовки отказа занятости: стабильный код и Retry-After."""
+    holder = error.holder
+    body: dict[str, Any] = {"error": str(error), "code": holder or BUSY_CODE}
+    retry = RETRY_AFTER_SECONDS.get(holder or "", 1)
+    return body, {"Retry-After": str(retry)}
 
 
 class _Handler(BaseHTTPRequestHandler):
@@ -64,12 +73,19 @@ class _Handler(BaseHTTPRequestHandler):
                 seconds = int(window)
             except ValueError:
                 seconds = 300
+            buckets = query.get("buckets", ["30"])[0]
+            try:
+                count = int(buckets)
+            except ValueError:
+                count = 30
             send_json(
                 self,
                 200,
                 {
                     "stats": self.engine.snapshot(),
-                    "telemetry": self.telemetry.snapshot(window_seconds=seconds),
+                    "telemetry": self.telemetry.snapshot(
+                        window_seconds=seconds, buckets=count
+                    ),
                 },
             )
         elif parsed.path == "/stats":
@@ -128,14 +144,12 @@ class _Handler(BaseHTTPRequestHandler):
                 payload = {"vectors": vectors}
             send_json(self, 200, payload)
         except BusyError as error:
-            body: dict[str, Any] = {"error": str(error)}
-            if error.holder is not None:
-                body["code"] = error.holder
-            send_json(self, 503, body)
+            body, headers = _busy(error)
+            send_json(self, 503, body, headers=headers)
         except CpuComputeForbidden as error:
             send_json(self, 503, {"error": str(error), "code": GPU_REQUIRED_CODE})
         except FailedError as error:
-            send_json(self, 500, {"error": str(error), "code": ENGINE_FAILED_CODE})
+            send_json(self, 500, {"error": str(error), "code": error.code})
 
     def _rerank(self) -> None:
         obj = body_json(self)
@@ -155,15 +169,16 @@ class _Handler(BaseHTTPRequestHandler):
             send_json(self, 400, refusal)
             return
         try:
-            scores, available = self.engine.rerank_many(groups)
+            scores, available = self.engine.rerank_many(groups, headers=self.headers)
         except BusyError as error:
-            body: dict[str, Any] = {"error": str(error)}
-            if error.holder is not None:
-                body["code"] = error.holder
-            send_json(self, 503, body)
+            body, headers = _busy(error)
+            send_json(self, 503, body, headers=headers)
+            return
+        except CpuComputeForbidden as error:
+            send_json(self, 503, {"error": str(error), "code": GPU_REQUIRED_CODE})
             return
         except FailedError as error:
-            send_json(self, 500, {"error": str(error), "code": ENGINE_FAILED_CODE})
+            send_json(self, 500, {"error": str(error), "code": error.code})
             return
         if batched:
             send_json(self, 200, {"scores": scores, "available": available})
@@ -193,12 +208,14 @@ class _Handler(BaseHTTPRequestHandler):
                 texts, batch_size=64, bulk=False, headers=self.headers
             )
         except BusyError as error:
+            body, headers = _busy(error)
             send_openai_error(
                 self,
                 503,
                 str(error),
-                code=error.holder or "server_error",
+                code=body["code"],
                 error_type="server_error",
+                headers=headers,
             )
             return
         except CpuComputeForbidden as error:
@@ -208,7 +225,7 @@ class _Handler(BaseHTTPRequestHandler):
             return
         except FailedError as error:
             send_openai_error(
-                self, 500, str(error), code="engine_failed", error_type="server_error"
+                self, 500, str(error), code=error.code, error_type="server_error"
             )
             return
 

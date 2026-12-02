@@ -45,7 +45,7 @@ DASHBOARD_HTML = r"""<!doctype html>
 </head>
 <body>
 <header>
-  <h1>onesmcp-embeddings</h1>
+  <h1>onesmcp-embeddings <span id="version" class="muted"></span></h1>
   <span id="status" class="pill">подключение…</span>
 </header>
 <main>
@@ -140,6 +140,7 @@ DASHBOARD_HTML = r"""<!doctype html>
   async function refresh() {
     try {
       const response = await fetch('/metrics?window=' + windowSec, {cache: 'no-store'});
+      if (!response.ok) throw new Error('HTTP ' + response.status);
       const data = await response.json();
       const stats = data.stats || {};
       const metrics = data.telemetry || {};
@@ -147,6 +148,8 @@ DASHBOARD_HTML = r"""<!doctype html>
       const downloads = stats.download || [];
       const loading = downloads.find(item =>
         item.status === 'downloading' || item.status === 'checking' || item.status === 'pending');
+
+      $('version').textContent = stats.version ? 'v' + stats.version : '';
 
       const status = $('status');
       status.textContent = stats.model_error ? 'ошибка модели'
@@ -178,7 +181,11 @@ DASHBOARD_HTML = r"""<!doctype html>
       } else {
         for (const [route, count] of entries) {
           const row = document.createElement('tr');
-          row.innerHTML = '<td>' + route + '</td><td>' + count + '</td>';
+          const name = document.createElement('td');
+          name.textContent = route;
+          const value = document.createElement('td');
+          value.textContent = String(count);
+          row.append(name, value);
           routes.appendChild(row);
         }
       }

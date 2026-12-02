@@ -9,8 +9,17 @@ from dataclasses import dataclass
 from typing import Any
 
 # Служебные страницы сами часто опрашивают метрики и не должны искажать график.
+# `/v1/models` — дешёвая проба клиентов, а не полезная нагрузка.
 EXCLUDED_ROUTES = frozenset(
-    {"/", "/dashboard", "/metrics", "/health", "/stats", "/favicon.ico"}
+    {
+        "/",
+        "/dashboard",
+        "/metrics",
+        "/health",
+        "/stats",
+        "/v1/models",
+        "/favicon.ico",
+    }
 )
 
 
@@ -52,8 +61,16 @@ class Telemetry:
         history: list[dict[str, Any]] = []
         for index in range(count_buckets):
             start = cutoff + index * span
-            end = start + span
-            inside = [r.duration_ms for r in records if start <= r.ts < end]
+            # На грубых часах Windows time.time() может вернуть то же значение
+            # для записи и для now: последний интервал обязан включать правый
+            # край, иначе свежие запросы не попадают ни в один столбец.
+            last = index == count_buckets - 1
+            end = now if last else start + span
+            inside = [
+                record.duration_ms
+                for record in records
+                if start <= record.ts and (record.ts <= end if last else record.ts < end)
+            ]
             history.append(
                 {
                     "ts": round(end, 3),

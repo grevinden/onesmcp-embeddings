@@ -16,6 +16,7 @@ from .protocol import (
     CPU_COMPUTE_FORBIDDEN_MESSAGE,
     ENGINE_FAILED_CODE,
     INDEXING_CODE,
+    MODEL_FILES_MISSING_CODE,
     SEARCH_CODE,
     WARMING_UP_CODE,
     RerankGroup,
@@ -42,18 +43,30 @@ class BusyError(RuntimeError):
 
 
 class FailedError(RuntimeError):
-    pass
+    """Отказ расчёта; ``code`` отличает отсутствие весов от прочих сбоев."""
+
+    def __init__(self, message: str, *, code: str = ENGINE_FAILED_CODE) -> None:
+        super().__init__(message)
+        self.code = code
 
 
 class CpuComputeForbidden(RuntimeError):
     pass
 
 
-@dataclass
+@dataclass(frozen=True)
 class HybridVector:
     dense: list[float]
     sparse_indices: list[int]
     sparse_values: list[float]
+
+    def __post_init__(self) -> None:
+        # Инвариант разреженной части: индекс и вес идут парами.
+        if len(self.sparse_indices) != len(self.sparse_values):
+            raise ValueError(
+                "sparse_indices и sparse_values разной длины: "
+                f"{len(self.sparse_indices)} != {len(self.sparse_values)}"
+            )
 
 
 def _resolve_device(requested: str) -> str:
@@ -138,13 +151,19 @@ class EmbeddingsEngine:
         self._device = settings.device
         self._downloads: dict[str, dict[str, Any]] = {}
         self._download_lock = threading.Lock()
+        self._started = time.time()
 
     # ---------- состояние ----------
     def snapshot(self) -> dict[str, Any]:
+        from . import __version__
+
         return {
+            "version": __version__,
+            "uptime_seconds": int(time.time() - self._started),
             "tools": {},
             "model_loaded": self._model_used,
             "reranker_loaded": self._rerank_used,
+            "reranker_failed": self._reranker_failed,
             "device": self._device,
             "model_name": self.settings.model,
             "busy_with": self._holder,
@@ -303,7 +322,12 @@ class EmbeddingsEngine:
             explained = _explain(error)
             if marks_model:
                 self._model_error = explained
-            raise FailedError(explained) from error
+            code = (
+                MODEL_FILES_MISSING_CODE
+                if explained == MODEL_FILES_MISSING_MESSAGE
+                else ENGINE_FAILED_CODE
+            )
+            raise FailedError(explained, code=code) from error
 
     def _check_cpu(self, headers: Any) -> None:
         if (
@@ -334,11 +358,14 @@ class EmbeddingsEngine:
                 self._device = device
         return self._embedder
 
-    def _ensure_reranker(self) -> _CrossEncoder | None:
+    def _ensure_reranker(self, headers: Any) -> _CrossEncoder | None:
         if self.settings.rerank_mode == "off" or self._reranker_failed:
             return None
         if self._reranker is not None:
             return self._reranker
+        # Запрет процессора обязан быть общим для всех расчётов: иначе
+        # ONESMCP_GPU_REQUIRED=1 пропускает переоценку на CPU.
+        self._check_cpu(headers)
         with self._init_lock:
             if self._reranker is None:
                 device = _resolve_device(self.settings.device)
@@ -415,9 +442,13 @@ class EmbeddingsEngine:
         groups: list[RerankGroup],
         *,
         warming: bool = False,
+        headers: Any = None,
     ) -> tuple[list[dict[str, float]] | None, bool]:
         try:
-            reranker = self._ensure_reranker()
+            reranker = self._ensure_reranker(headers)
+        except CpuComputeForbidden:
+            # Запрет CPU — это не поломка реранкера: липкий флаг не ставим.
+            raise
         except Exception:
             log.exception("не удалось подготовить реранкер")
             self._reranker_failed = True
@@ -524,7 +555,9 @@ class EmbeddingsEngine:
         except Exception:
             log.exception("прогрев модели эмбеддингов не удался")
         try:
-            reranker = self._ensure_reranker()
+            reranker = self._ensure_reranker({})
+        except CpuComputeForbidden:
+            log.info("переоценка на CPU запрещена — реранкер не загружаем")
         except Exception:
             log.exception("прогрев реранкера не удался")
         else:
@@ -533,6 +566,7 @@ class EmbeddingsEngine:
                     self.rerank_many(
                         [RerankGroup("прогрев", [("warmup", "прогрев переоценщика выдачи")])],
                         warming=True,
+                        headers={},
                     )
                 except Exception:
                     log.exception("прогрев реранкера не удался")

@@ -2,7 +2,15 @@
 
 Каталог описывает модели данных и бизнес-модели службы [`onesmcp-embeddings`](../README.md) — автономной HTTP-службы векторизации и переоценки текстов для Linux + NVIDIA GPU. Служба повторяет HTTP-протокол компонента `mcp_embeddings` из one-s-mcp, но не обслуживает протокол MCP (см. [Архитектура службы](#архитектура-службы) и [Соглашения и известные расхождения](#соглашения-и-известные-расхождения)).
 
-Рабочая версия пакета — 0.1.5 ([`pyproject.toml`](../pyproject.toml:7)); расхождение с [`__version__`](../onesmcp_embeddings_linux/__init__.py:3) задокументировано ниже и не исправляется документацией.
+Рабочая версия пакета — 0.1.6. Версия объявлена один раз в
+[`__init__.py`](../onesmcp_embeddings_linux/__init__.py:5), а
+[`pyproject.toml`](../pyproject.toml:40) читает её через `[tool.hatch.version]`,
+поэтому метаданные пакета и ответ `/metrics` не расходятся.
+
+Каталог описывает состояние кода на 0.1.5; правки 0.1.6 перечислены в разделе
+[«Что изменилось в 0.1.6»](#что-изменилось-в-016). Ссылки с номерами строк в
+карточках указывают на файлы версии 0.1.5, если рядом не сказано иное: номера
+строк после правок сместились, а имена сущностей остались прежними.
 
 Аудитория каталога:
 
@@ -373,24 +381,48 @@ docs/
 | `DockerImage` | [`Dockerfile:1`](../Dockerfile:1) | — | GHCR-образ ([`docker-publish.yml`](../.github/workflows/docker-publish.yml:1)), контейнер башни |
 | `PackageMetadata` | [`pyproject.toml:5`](../pyproject.toml:5) | — | pip/uv, console scripts |
 
+## Что изменилось в 0.1.6
+
+Правки сделаны после аудита 0.1.5. Карточки ниже описывают прежнее поведение;
+здесь — отличия, на которые опирается код `main`.
+
+- **Версия одна.** `pyproject.toml` читает `__version__` из
+  [`__init__.py`](../onesmcp_embeddings_linux/__init__.py:5); `/metrics` и
+  дашборд показывают `stats.version`.
+- **Коды отказов.** `503` занятости всегда несёт `code` (`warming_up`,
+  `indexing`, `search`, `busy`) и `Retry-After`; нехватка весов —
+  `500 model_files_missing`, прочие сбои — `engine_failed`.
+- **CPU-запрет общий.** `ONESMCP_GPU_REQUIRED=1` проверяется и в
+  `_ensure_reranker`; отказ CPU больше не включает липкий `reranker_failed`.
+- **Лимиты.** Константы `MAX_TEXT_BYTES` нет: тело — до 8 МиБ
+  (`MAX_PLAIN_BODY`), отдельного лимита на текст нет, длинный текст обрезает
+  токенизатор.
+- **Телеметрия.** `/metrics` принимает `?buckets=`; `/v1/models` исключён как
+  служебная проба; последний столбец истории включает правый край, поэтому
+  свежие запросы не теряются на грубых часах Windows.
+- **Эксплуатация.** Docker-образ собирается из контекста (`COPY . /src`),
+  healthcheck смотрит `/stats` на `model_loaded`/`model_error`; systemd-юнит
+  получил `Wants=network-online.target`, `Restart=always` и `EnvironmentFile`;
+  CI прогоняет pytest.
+
 ## Соглашения и известные расхождения
 
 Задокументировано как есть; исправления — задача кода, не документации.
 
-- **Версии расходятся.** [`pyproject.toml`](../pyproject.toml:7) — `0.1.5`, [`__version__`](../onesmcp_embeddings_linux/__init__.py:3) — `"0.1.1"`. В карточках рабочей считается версия манифеста; [`__version__`](../onesmcp_embeddings_linux/__init__.py:3) не используется в HTTP-ответах.
+- **Версия теперь одна.** [`__version__`](../onesmcp_embeddings_linux/__init__.py:5) — источник истины; [`pyproject.toml`](../pyproject.toml:40) читает её через `[tool.hatch.version]`, а `/metrics` возвращает в `stats.version`. Расхождение `0.1.1`/`0.1.5` из аудита закрыто в 0.1.6.
 - **`ONESMCP_COMPUTE_PASS` читается, но не проверяется.** [`Settings.compute_pass`](../onesmcp_embeddings_linux/config.py:38) заполняется из окружения и нигде дальше не участвует; парольного контроля запросов в службе нет.
-- **`embeddings_busy` — всегда `None`.** Поле снимка ([`snapshot()`](../onesmcp_embeddings_linux/engine.py:152)) сохранено для формата one-s-mcp; реальная занятость передаётся полем `busy_with` и holder'ом в отказах.
-- **`tools: {}` — заглушка MCP-совместимости** ([`snapshot()`](../onesmcp_embeddings_linux/engine.py:145)); инструментов у службы нет, она не обслуживает протокол MCP.
-- **Часть переменных окружения живёт вне `Settings`:** `ONESMCP_EMBEDDINGS_LOGLEVEL` ([`server.py`](../onesmcp_embeddings_linux/server.py:249)) и `HF_HOME` ([`server.py`](../onesmcp_embeddings_linux/server.py:255), [`download.py`](../onesmcp_embeddings_linux/download.py:50)) читаются напрямую.
-- **Docker-образ собирается из ветки `main`** ([`Dockerfile`](../Dockerfile:20)), а не из локального контекста: тег образа отражает момент сборки workflow ([`docker-publish.yml`](../.github/workflows/docker-publish.yml:1)), а не обязательно версию манифеста внутри репозитория.
+- **`embeddings_busy` — всегда `None`.** Поле снимка ([`snapshot()`](../onesmcp_embeddings_linux/engine.py:157)) сохранено для формата one-s-mcp; реальная занятость передаётся полем `busy_with` и holder'ом в отказах.
+- **`tools: {}` — заглушка MCP-совместимости** ([`snapshot()`](../onesmcp_embeddings_linux/engine.py:157)); инструментов у службы нет, она не обслуживает протокол MCP.
+- **Часть переменных окружения живёт вне `Settings`:** `ONESMCP_EMBEDDINGS_LOGLEVEL` и `HF_HOME` читаются напрямую в [`server.py`](../onesmcp_embeddings_linux/server.py) и [`download.py`](../onesmcp_embeddings_linux/download.py).
+- **Docker-образ собирается из контекста того же коммита** ([`Dockerfile`](../Dockerfile:20)), а не из ветки `main`: содержимое образа воспроизводимо, healthcheck проверяет готовность модели, а не только порт.
 - **Значения по умолчанию `Settings` вычисляются при импорте модуля** (class body dataclass), поэтому переменные окружения нужно задавать до запуска процесса; подмена `os.environ` после импорта эффекта не даёт.
 - **Канон шапки карточки — blockquote.** Все 36 карточек используют единую blockquote-шапку `> **Категория:** … · **Слой:** … · **Исходник:** …`.
-- **`docs/` не является источником истины по составу моделей.** Источник истины — код в [`onesmcp_embeddings_linux/`](../onesmcp_embeddings_linux/__init__.py:1); карточки и реестр синхронизированы с ним на момент версии 0.1.5 ([`pyproject.toml`](../pyproject.toml:7)).
+- **`docs/` не является источником истины по составу моделей.** Источник истины — код в [`onesmcp_embeddings_linux/`](../onesmcp_embeddings_linux/__init__.py:1); карточки синхронизированы с кодом 0.1.5, а отличия 0.1.6 собраны в разделе выше.
 
 ## Открытые вопросы
 
 - Язык документации — русский (принято); имена моделей, полей, кодов ошибок и переменных окружения остаются как в коде. Подтвердить для всех 36 карточек.
-- Синхронизировать ли [`__version__`](../onesmcp_embeddings_linux/__init__.py:3) с [`pyproject.toml`](../pyproject.toml:7) (или удалить), чтобы каталог не указывал на расхождение в каждой карточке?
+- Версия синхронизирована в 0.1.6: единственный источник — [`__version__`](../onesmcp_embeddings_linux/__init__.py:5), манифест читает её динамически. Открытым остаётся только вопрос, показывать ли версию в `/health` (сейчас — в `/stats` и дашборде).
 - Считать ли деплой-артефакты ([`Dockerfile`](../Dockerfile:1), [`onesmcp-embeddings.service`](../onesmcp-embeddings.service:1), [`pyproject.toml`](../pyproject.toml:5)) моделями данных? В реестре они числятся как `DockerImage`, `SystemdUnit`, `PackageMetadata`.
 - Считать ли `DashboardClient` отдельной моделью (весь JS в [`dashboard.py`](../onesmcp_embeddings_linux/dashboard.py:4)) или частью `MetricsPayload`? В реестре — отдельная модель.
 - `ONESMCP_COMPUTE_PASS`: описывать как «запланировано» или как «незакрытый разрыв» с one-s-mcp? В реестре и этой таблице — как факт «читается, не проверяется».

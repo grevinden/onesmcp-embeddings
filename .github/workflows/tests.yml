@@ -1,0 +1,26 @@
+name: Tests
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  pytest:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v5
+
+      # Тесты проверяют чистую логику: torch и FlagEmbedding импортируются
+      # только в момент расчёта, поэтому тяжёлые колёса в CI не нужны.
+      - name: Run unit tests
+        run: uv run --no-project --with pytest --with huggingface-hub pytest -q

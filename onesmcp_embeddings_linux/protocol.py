@@ -11,16 +11,24 @@ from http.server import BaseHTTPRequestHandler
 from typing import Any
 
 MAX_TEXTS = 2048
-MAX_TEXT_BYTES = 2048
-MAX_PLAIN_BODY = 2 * MAX_TEXTS * MAX_TEXT_BYTES
+# Потолок тела запроса — 8 МиБ. Длина отдельного текста не ограничивается:
+# токенизатор всё равно обрежет её до MCP_EMBEDDINGS_MAX_TOKENS.
+MAX_PLAIN_BODY = 8 * 1024 * 1024
 
 TOO_MUCH_CODE = "too_much"
 GPU_REQUIRED_CODE = "gpu_required"
 ENGINE_FAILED_CODE = "engine_failed"
+MODEL_FILES_MISSING_CODE = "model_files_missing"
 
 WARMING_UP_CODE = "warming_up"
 INDEXING_CODE = "indexing"
 SEARCH_CODE = "search"
+# Замок занят, но держатель не назван: клиенту всё равно нужен стабильный код.
+BUSY_CODE = "busy"
+
+# Сколько клиенту подождать перед повтором: прогрев идёт минутами, а очередь
+# поиска/индексации на одном замке рассасывается за секунды.
+RETRY_AFTER_SECONDS = {WARMING_UP_CODE: 15, INDEXING_CODE: 1, SEARCH_CODE: 1}
 
 CPU_COMPUTE_FORBIDDEN_MESSAGE = (
     "Серверу нечем считать отпечатки: видеокарта недоступна, "
@@ -60,11 +68,19 @@ def _record(handler: BaseHTTPRequestHandler, status: int) -> None:
     telemetry.record(getattr(handler, "_route", "?"), elapsed, status)
 
 
-def send_json(handler: BaseHTTPRequestHandler, status: int, payload: Any) -> None:
+def send_json(
+    handler: BaseHTTPRequestHandler,
+    status: int,
+    payload: Any,
+    *,
+    headers: dict[str, str] | None = None,
+) -> None:
     data = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
     handler.send_response(status)
     handler.send_header("Content-Type", "application/json; charset=utf-8")
     handler.send_header("Content-Length", str(len(data)))
+    for key, value in (headers or {}).items():
+        handler.send_header(key, value)
     handler.end_headers()
     handler.wfile.write(data)
     _record(handler, status)
@@ -257,6 +273,7 @@ def send_openai_error(
     code: str = "invalid_request_error",
     error_type: str = "invalid_request_error",
     param: str | None = None,
+    headers: dict[str, str] | None = None,
 ) -> None:
     send_json(
         handler,
@@ -269,6 +286,7 @@ def send_openai_error(
                 "code": code,
             }
         },
+        headers=headers,
     )
 
 

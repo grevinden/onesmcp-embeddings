@@ -44,7 +44,7 @@ uv, установленный как snap (`/snap/bin/uv`, `/snap/bin/uvx`).
 Разовый запуск:
 
 ```bash
-uvx --from git+https://github.com/grevinden/onesmcp-embeddings@v0.1.5 \
+uvx --from git+https://github.com/grevinden/onesmcp-embeddings@v0.1.6 \
     onesmcp-embeddings-linux
 ```
 
@@ -52,7 +52,7 @@ uvx --from git+https://github.com/grevinden/onesmcp-embeddings@v0.1.5 \
 видит процесс как часть юнита, и логи попадают в `journalctl --user -u`:
 
 ```bash
-uv tool install --from git+https://github.com/grevinden/onesmcp-embeddings@v0.1.5 \
+uv tool install --from git+https://github.com/grevinden/onesmcp-embeddings@v0.1.6 \
     onesmcp-embeddings-linux
 ```
 
@@ -66,7 +66,7 @@ uv tool install --from git+https://github.com/grevinden/onesmcp-embeddings@v0.1.
 Если хочется скачать заранее и видеть прогресс в терминале:
 
 ```bash
-uvx --from git+https://github.com/grevinden/onesmcp-embeddings@v0.1.5 \
+uvx --from git+https://github.com/grevinden/onesmcp-embeddings@v0.1.6 \
     onesmcp-embeddings-download-models
 ```
 
@@ -141,7 +141,9 @@ curl -s -X POST http://127.0.0.1:60174/v1/embeddings \
 {"error":{"message":"...","type":"invalid_request_error","param":null,"code":"invalid_request_error"}}
 ```
 
-Действуют те же пределы: 2048 текстов на запрос и 2048 байт на текст.
+Действуют те же пределы: 2048 текстов на запрос и 8 МиБ на тело. Отдельного
+лимита на длину текста нет: текст сверх `MCP_EMBEDDINGS_MAX_TOKENS` (512)
+токенизатор обрезает — это поведение bge-m3.
 
 ## Параметры моделей для клиентов
 
@@ -168,7 +170,7 @@ curl -s -X POST http://127.0.0.1:60174/v1/embeddings \
 | `base_url` | `api_base`, `endpoint`, `url`, `api_url` | OpenAI-совместимый API: `http://192.168.1.99:60174/v1`. Собственные маршруты (`/encode`, `/encode_hybrid`, `/rerank`) работают без `/v1`. |
 | `api_key` | `token`, `Authorization`, `api_token` | Любая непустая строка, например `not-needed`. Ключ не проверяется, но большинство клиентов требуют его наличия. |
 | `model` | `model_id`, `model_name`, `embedding_model`, `engine`, `deployment` | Для эмбеддингов — `BAAI/bge-m3`, для реранкера — `BAAI/bge-reranker-v2-m3`. В `/v1/embeddings` поле `model` не проверяется и не влияет на результат: в ответе всё равно возвращается фактически загруженная модель. `/v1/models` отдаёт оба идентификатора. |
-| `input` | `texts`, `text`, `documents`, `sentences`, `queries`, `inputs` | В `/v1/embeddings` — строка или массив строк. В собственных маршрутах — поле `texts` (массив). Не более 2048 текстов и 2048 байт на текст. |
+| `input` | `texts`, `text`, `documents`, `sentences`, `queries`, `inputs` | В `/v1/embeddings` — строка или массив строк. В собственных маршрутах — поле `texts` (массив). Не более 2048 текстов; тело запроса — до 8 МиБ. |
 | `dimensions` | `dim`, `d`, `embedding_dim`, `embedding_dimensions`, `vector_size`, `size`, `output_dim`, `n_dims`, `truncate_dim` | Размер плотного вектора — **1024**, фиксирован. Если клиент передаёт `dimensions`, поле игнорируется: урезать вектор нельзя. У sparse-части из `/encode_hybrid` длина переменная (`sparse_indices` + `sparse_values`). |
 | `encoding_format` | `format`, `response_format` | `float` (по умолчанию) или `base64`. `base64` — те же float32 в little-endian. Собственные маршруты всегда возвращают числа JSON. |
 | `batch_size` | `batch`, `chunk_size` | В `/encode` и `/encode_hybrid` — положительное целое, по умолчанию `64`. В `/v1/embeddings` жёстко равно `64`, клиентское значение игнорируется. У реранкера батч задаётся на сервере. |
@@ -200,7 +202,7 @@ curl -s -X POST http://127.0.0.1:60174/v1/embeddings \
 Готовый пример лежит в `onesmcp-embeddings.service`. Установка:
 
 ```bash
-uv tool install --from git+https://github.com/grevinden/onesmcp-embeddings@v0.1.5 \
+uv tool install --from git+https://github.com/grevinden/onesmcp-embeddings@v0.1.6 \
     onesmcp-embeddings-linux
 mkdir -p ~/.config/systemd/user
 cp onesmcp-embeddings.service ~/.config/systemd/user/
@@ -261,14 +263,9 @@ systemctl --user restart onesmcp-embeddings.service
 ## Docker и деплой на GitHub
 
 Образ один для всех видеокарт NVIDIA: база — последний CUDA 13
-(`nvidia/cuda:13.5.0-runtime-ubuntu24.04`). Исходники внутри образа не
-собираются: устанавливается uv, после чего `uv tool install` берёт приложение
-из основной ветки репозитория:
-
-```bash
-uv tool install --from git+https://github.com/grevinden/onesmcp-embeddings@main \
-    onesmcp-embeddings-linux
-```
+(`nvidia/cuda:13.5.0-runtime-ubuntu24.04`). Пакет собирается из исходников
+того же коммита, что и образ (контекст сборки), поэтому содержимое
+воспроизводимо и не зависит от состояния ветки `main` на момент сборки.
 
 При каждом push в `main` и при push тега `v*` workflow
 `.github/workflows/docker-publish.yml` публикует готовый образ в GitHub Container Registry:
@@ -291,7 +288,7 @@ docker build -t onesmcp-embeddings:local .
 ```bash
 docker run --rm --gpus all -p 127.0.0.1:80:80 \
   -v "$HOME/.cache/huggingface:/root/.cache/huggingface" \
-  ghcr.io/grevinden/onesmcp-embeddings:0.1.5
+  ghcr.io/grevinden/onesmcp-embeddings:0.1.6
 ```
 
 Внутренний порт можно изменить переменной `ONESMCP_EMBEDDINGS_PORT`. В образе
@@ -339,11 +336,13 @@ export ONESMCP_EMBEDDINGS_AUTO_DOWNLOAD=0
 
 ## Ограничения протокола
 
-- не более 2048 текстов на запрос;
-- не более 2048 байт на текст;
+- не более 2048 текстов на запрос; тело запроса — до 8 МиБ;
+- отдельного лимита на длину текста нет: длиннее `max_tokens` (512) токенизатор обрезает;
 - `gzip` разбирается только для `/rerank`;
-- при занятой модели ответ `503` с кодом `warming_up`, `indexing` или `search`;
-- при отсутствии GPU и `ONESMCP_GPU_REQUIRED=1` — `503 gpu_required`.
+- при занятой модели ответ `503` с кодом `warming_up`, `indexing` или `search`
+  (если держатель неизвестен — `busy`) и заголовком `Retry-After`;
+- при отсутствии GPU и `ONESMCP_GPU_REQUIRED=1` — `503 gpu_required`, в том числе для `/rerank`;
+- при нехватке весов в кэше — `500 model_files_missing` (отличается от `engine_failed`).
 
 ## Разработка
 
@@ -356,7 +355,9 @@ uv run python -m onesmcp_embeddings_linux
 В каталоге `scripts/` есть проверки протокола и сверка с эталоном живой
 службы; эталоны лежат в `tests/fixtures/`.
 
-Версии фиксируются тегами `vX.Y.Z`. Текущая версия — `0.1.5`.
+Версии фиксируются тегами `vX.Y.Z`. Текущая версия — `0.1.6`. Она хранится
+только в `onesmcp_embeddings_linux/__init__.py`, а `pyproject.toml` читает её
+оттуда через `[tool.hatch.version]`.
 
 ## Лицензия
 
