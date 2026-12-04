@@ -2,7 +2,7 @@
 
 # Единственный источник версии: её же читает hatchling при сборке пакета
 # ([tool.hatch.version] в pyproject.toml), поэтому метаданные и код не разъедутся.
-__version__ = "0.1.8"
+__version__ = "0.1.9"
 
 __all__ = ["Settings", "EmbeddingsEngine", "build_server", "main", "__version__"]
 

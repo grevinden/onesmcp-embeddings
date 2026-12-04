@@ -1,4 +1,5 @@
 import logging
+from typing import Any
 
 import pytest
 
@@ -61,6 +62,21 @@ def test_count_tokens_uses_loaded_embedder_tokenizer():
 
 def test_count_tokens_without_model_returns_zero():
     assert EmbeddingsEngine(Settings()).count_tokens(["ab"]) == 0
+
+
+def test_empty_encode_returns_empty_without_touching_model(monkeypatch):
+    engine = EmbeddingsEngine(Settings())
+    called: list[Any] = []
+
+    def _unexpected(headers):
+        called.append(headers)
+        raise AssertionError("пустой батч не должен загружать модель")
+
+    monkeypatch.setattr(engine, "_ensure_embedder", _unexpected)
+
+    assert engine.encode([], batch_size=64, bulk=True, headers={}) == []
+    assert engine.encode_hybrid([], batch_size=64, bulk=True, headers={}) == []
+    assert called == []
 
 
 def test_reranker_failure_is_logged_and_disables_reranker(monkeypatch, caplog):

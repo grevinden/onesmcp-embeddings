@@ -424,6 +424,10 @@ class EmbeddingsEngine:
         headers: Any,
         warming: bool = False,
     ) -> list[list[float]]:
+        # Пустой список — не ошибка расчёта: FlagEmbedding на нём падает с
+        # AttributeError. Отвечаем пустым результатом, не занимая GPU.
+        if not texts:
+            return []
         with self._gpu(bulk=bulk, warming=warming):
             with self._translated():
                 embedder = self._ensure_embedder(headers)
@@ -448,6 +452,9 @@ class EmbeddingsEngine:
         bulk: bool,
         headers: Any,
     ) -> list[HybridVector]:
+        # См. encode(): пустой батч не должен доходить до FlagEmbedding.
+        if not texts:
+            return []
         with self._gpu(bulk=bulk):
             with self._translated():
                 embedder = self._ensure_embedder(headers)
