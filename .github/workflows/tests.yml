@@ -20,7 +20,9 @@ jobs:
       - name: Set up uv
         uses: astral-sh/setup-uv@v5
 
-      # Тесты проверяют чистую логику: torch и FlagEmbedding импортируются
-      # только в момент расчёта, поэтому тяжёлые колёса в CI не нужны.
+      # Тесты проверяют чистую логику и живую службу: torch и FlagEmbedding
+      # импортируются только в момент расчёта, поэтому тяжёлые колёса в CI не
+      # нужны. HTTP-стек (FastAPI, uvicorn, NiceGUI, cashews) подтягиваем явно:
+      # pytest собирает пакет без установки зависимостей проекта.
       - name: Run unit tests
-        run: uv run --no-project --with pytest --with huggingface-hub pytest -q
+        run: uv run --no-project --with pytest --with huggingface-hub --with fastapi --with uvicorn --with nicegui --with cashews pytest -q

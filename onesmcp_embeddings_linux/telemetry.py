@@ -22,6 +22,30 @@ EXCLUDED_ROUTES = frozenset(
     }
 )
 
+# Группы отказов для панели: «что чинить» видно сразу.
+# queue — GPU занят соседом, это не поломка, а порядок очереди;
+# limits — запрос не проходит по нашим пределам (чинит клиент);
+# gpu — нет видеокарты; engine — сломалась служба;
+# остальные 4xx — клиент, 5xx — сервер.
+QUEUE_CODES = frozenset({"warming_up", "indexing", "search", "busy"})
+LIMIT_CODES = frozenset({"too_much"})
+GPU_CODES = frozenset({"gpu_required"})
+ENGINE_CODES = frozenset({"engine_failed", "model_files_missing"})
+
+
+def error_group(code: str | None, status: int) -> str:
+    if code in QUEUE_CODES:
+        return "queue"
+    if code in LIMIT_CODES:
+        return "limits"
+    if code in GPU_CODES:
+        return "gpu"
+    if code in ENGINE_CODES:
+        return "engine"
+    if status >= 500:
+        return "server"
+    return "client"
+
 
 @dataclass(frozen=True)
 class Record:
@@ -29,6 +53,11 @@ class Record:
     route: str
     duration_ms: float
     status: int
+    # Машинный код отказа (search, too_much, engine_failed...) или None.
+    code: str | None = None
+    # Размер нагрузки: сколько текстов и сколько байт тела получил запрос.
+    texts: int = 0
+    body_bytes: int = 0
 
 
 class Telemetry:
@@ -36,12 +65,29 @@ class Telemetry:
         self._records: deque[Record] = deque(maxlen=max_records)
         self._lock = threading.Lock()
 
-    def record(self, route: str, duration_ms: float, status: int) -> None:
+    def record(
+        self,
+        route: str,
+        duration_ms: float,
+        status: int,
+        *,
+        code: str | None = None,
+        texts: int = 0,
+        body_bytes: int = 0,
+    ) -> None:
         if route in EXCLUDED_ROUTES:
             return
         with self._lock:
             self._records.append(
-                Record(ts=time.time(), route=route, duration_ms=duration_ms, status=status)
+                Record(
+                    ts=time.time(),
+                    route=route,
+                    duration_ms=duration_ms,
+                    status=status,
+                    code=code,
+                    texts=texts,
+                    body_bytes=body_bytes,
+                )
             )
 
     def snapshot(self, window_seconds: int = 300, buckets: int = 30) -> dict[str, Any]:
@@ -55,7 +101,48 @@ class Telemetry:
         durations = sorted(record.duration_ms for record in records)
         total = len(durations)
         by_route = Counter(record.route for record in records)
-        errors = sum(1 for record in records if record.status >= 400)
+        failures = [record for record in records if record.status >= 400]
+        errors = len(failures)
+
+        by_status = Counter(f"{record.status // 100}xx" for record in records)
+        error_codes = Counter(
+            record.code or f"http_{record.status}" for record in failures
+        )
+        errors_by_group = Counter(
+            error_group(record.code, record.status) for record in failures
+        )
+
+        routes: dict[str, dict[str, Any]] = {}
+        for route, count in by_route.items():
+            inside = [record for record in records if record.route == route]
+            route_durations = sorted(record.duration_ms for record in inside)
+            route_errors = sum(1 for record in inside if record.status >= 400)
+            routes[route] = {
+                "requests": count,
+                "errors": route_errors,
+                "error_percent": round(100.0 * route_errors / count, 1) if count else 0.0,
+                "avg_ms": (
+                    round(sum(route_durations) / len(route_durations), 2)
+                    if route_durations
+                    else 0.0
+                ),
+                "p95_ms": (
+                    _percentile(route_durations, 0.95) if route_durations else 0.0
+                ),
+            }
+
+        recent_errors = [
+            {
+                "ts": round(record.ts, 3),
+                "route": record.route,
+                "status": record.status,
+                "code": record.code,
+                "texts": record.texts,
+                "body_bytes": record.body_bytes,
+                "duration_ms": round(record.duration_ms, 2),
+            }
+            for record in sorted(failures, key=lambda item: item.ts, reverse=True)[:10]
+        ]
 
         span = window / count_buckets
         history: list[dict[str, Any]] = []
@@ -84,8 +171,19 @@ class Telemetry:
             "updated": round(now, 3),
             "requests": total,
             "errors": errors,
+            "error_percent": round(100.0 * errors / total, 1) if total else 0.0,
             "avg_ms": round(sum(durations) / total, 2) if total else 0.0,
-            "p95_ms": round(durations[min(total - 1, int(total * 0.95))], 2) if total else 0.0,
+            "p95_ms": _percentile(durations, 0.95) if total else 0.0,
             "by_route": dict(sorted(by_route.items())),
+            "by_status": dict(sorted(by_status.items())),
+            "error_codes": dict(error_codes.most_common()),
+            "errors_by_group": dict(errors_by_group.most_common()),
+            "routes": dict(sorted(routes.items())),
+            "recent_errors": recent_errors,
             "history": history,
         }
+
+
+def _percentile(sorted_values: list[float], part: float) -> float:
+    index = min(len(sorted_values) - 1, int(len(sorted_values) * part))
+    return round(sorted_values[index], 2)

@@ -3,7 +3,7 @@
 HTTP-служба эмбеддингов для [one-s-mcp](https://github.com/) на Linux-машине с GPU.
 Говорит тем же протоколом, что встроенный `mcp_embeddings`: `GET /stats`,
 `POST /encode`, `POST /encode_hybrid`, `POST /rerank`. Дополнительно есть
-OpenAI-совместимые `POST /v1/embeddings`, `GET /v1/models` и дашборд на `/`.
+OpenAI-совместимые `POST /v1/embeddings`, `GET /v1/models` и дашборд на `/dashboard`.
 
 Служба нужна, чтобы вынести расчёт отпечатков с Windows-машины на отдельный
 компьютер с видеокартой. MCP-сервисы, базы и gateway остаются на Windows;
@@ -31,10 +31,13 @@ Windows: 127.0.0.1:60174  ──portproxy──▶  tower:60174 ─▶FlagEmbedd
 - переранжирование `BAAI/bge-reranker-v2-m3`, если веса доступны;
 - автоскачивание моделей при первом старте прямо в кэш Hugging Face;
 - те же коды ошибок и пределы, что у оригинала: `too_much`, `gpu_required`,
-  `warming_up`, `indexing`, `search`, `engine_failed`;
+  `warming_up`, `engine_failed`, `model_files_missing`;
+- занятость GPU не отвечает `503`: запросы ждут своей очереди; `503 warming_up`
+  приходит, только пока модель прогревается;
 - gzip для `/rerank`, обе формы запроса (старая и пакетная);
 - OpenAI-совместимые `POST /v1/embeddings` и `GET /v1/models`;
-- дашборд `/` со статусом модели, ошибками, p95 и графиком загруженности.
+- живой дашборд `/dashboard` (NiceGUI): состояние модели, группы отказов, коды
+  и таблицы маршрутов и последних отказов; `/` ведёт на него.
 
 ## Быстрый старт
 
@@ -44,7 +47,7 @@ uv, установленный как snap (`/snap/bin/uv`, `/snap/bin/uvx`).
 Разовый запуск:
 
 ```bash
-uvx --from git+https://github.com/grevinden/onesmcp-embeddings@v0.1.9 \
+uvx --from git+https://github.com/grevinden/onesmcp-embeddings@v0.1.10 \
     onesmcp-embeddings-linux
 ```
 
@@ -52,7 +55,7 @@ uvx --from git+https://github.com/grevinden/onesmcp-embeddings@v0.1.9 \
 видит процесс как часть юнита, и логи попадают в `journalctl --user -u`:
 
 ```bash
-uv tool install --from git+https://github.com/grevinden/onesmcp-embeddings@v0.1.9 \
+uv tool install --from git+https://github.com/grevinden/onesmcp-embeddings@v0.1.10 \
     onesmcp-embeddings-linux
 ```
 
@@ -66,7 +69,7 @@ uv tool install --from git+https://github.com/grevinden/onesmcp-embeddings@v0.1.
 Если хочется скачать заранее и видеть прогресс в терминале:
 
 ```bash
-uvx --from git+https://github.com/grevinden/onesmcp-embeddings@v0.1.9 \
+uvx --from git+https://github.com/grevinden/onesmcp-embeddings@v0.1.10 \
     onesmcp-embeddings-download-models
 ```
 
@@ -77,7 +80,7 @@ curl -s http://127.0.0.1:60174/stats
 curl -s http://127.0.0.1:60174/health
 curl -s -X POST http://127.0.0.1:60174/encode \
   -H 'Content-Type: application/json' \
-  -d '{"texts":["Пример текста"],"batch_size":8,"bulk":false}'
+  -d '{"texts":["Пример текста"],"batch_size":8}'
 curl -s -X POST http://127.0.0.1:60174/rerank \
   -H 'Content-Type: application/json' \
   -d '{"query":"запрос","candidates":[["a","первый текст"],["b","второй текст"]]}'
@@ -90,24 +93,18 @@ curl -s -X POST http://127.0.0.1:60174/rerank \
 
 ## Дашборд
 
-Главная страница `http://127.0.0.1:60174/` показывает текущее состояние:
-загружена ли модель и реранкер, устройство, занят ли движок, ошибки модели,
-число запросов и ошибок, средний отклик и p95, использование видеопамяти.
-Отдельная панель «Параметры модели» показывает, с чем служба работает сейчас:
-модель, устройство, контекст в токенах, размерность вектора, FP16, реранкер и
-его длину пары/батч. Эти же значения отдаёт `model_parameters` в `/stats` и
-`/metrics`, поэтому панель не расходится с API.
-Если модели ещё скачиваются, вверху показывается прогресс по каждому
-репозиторию (процент и объём), а в статусе — «загрузка моделей N%». Для вес,
-уже имеющихся в кэше, показывается «уже в кэше». График загруженности
-строится на Canvas без внешних библиотек: синяя линия —
-запросы, жёлтая — среднее время отклика. Можно переключить период (1/5/15
-минут) и поставить обновление на паузу.
+Страница `http://127.0.0.1:60174/dashboard` (корень `/` перенаправляет на неё)
+собрана на NiceGUI и обновляется сама каждые 2 секунды: карточки устройства,
+модели, аптайма, числа попыток прогрева и состояния реранкера, текущая ошибка
+модели, сводка запросов за окно (число, ошибки, процент, среднее и p95), группы
+отказов, коды вроде `too_much` или `engine_failed` и две таблицы — по маршрутам
+и последние отказы с кодом, объёмом тела и числом текстов. Графиков и панели
+настроек больше нет: источник данных один — `GET /metrics?window=300`, где
+`window` — число секунд от 1 до 3600; ответ содержит блоки `stats` и `telemetry`.
 
 Телеметрия хранится в памяти (последние 5000 запросов) и сбрасывается при
-перезапуске. Служебные опросы `/`, `/metrics`, `/health` и `/stats` в график не
-попадают. Данные для страницы отдаёт `GET /metrics?window=300`, где `window` —
-число секунд от 1 до 3600; ответ содержит блоки `stats` и `telemetry`.
+перезапуске. Служебные опросы `/`, `/dashboard`, `/metrics`, `/health`, `/stats`,
+`/v1/models` и `/favicon.ico` в статистику не попадают.
 
 ## OpenAI-совместимый API
 
@@ -188,12 +185,12 @@ curl -s -X POST http://127.0.0.1:60174/v1/embeddings \
 | `dimensions` | `dim`, `d`, `embedding_dim`, `embedding_dimensions`, `vector_size`, `size`, `output_dim`, `n_dims`, `truncate_dim` | Размер плотного вектора — **1024**, фиксирован. Если клиент передаёт `dimensions`, поле игнорируется: урезать вектор нельзя. У sparse-части из `/encode_hybrid` длина переменная (`sparse_indices` + `sparse_values`). |
 | `encoding_format` | `format`, `response_format` | `float` (по умолчанию) или `base64`. `base64` — те же float32 в little-endian. Собственные маршруты всегда возвращают числа JSON. |
 | `batch_size` | `batch`, `chunk_size` | В `/encode` и `/encode_hybrid` — положительное целое, по умолчанию `64`. В `/v1/embeddings` жёстко равно `64`, клиентское значение игнорируется. У реранкера батч задаётся на сервере. |
-| `bulk` | `is_bulk`, `indexing`, `mode` | Только в собственных маршрутах: `true` (по умолчанию) — длинная индексация, `false` — быстрый поиск. В `/v1/embeddings` всегда `false`. Влияет на очередь, не на вектора. |
+| `bulk` | `is_bulk`, `indexing`, `mode` | Принимается для совместимости и игнорируется: очередь расчёта одна, `bulk` больше не меняет поведение. В `/v1/embeddings` не используется. |
 | `task` | `input_type`, `type`, `purpose`, `query/document` | Не поддерживается. Служба не различает запрос и документ и не добавляет префиксы. Оставьте значение по умолчанию или не передавайте поле. |
 | `normalize` | `normalize_embeddings`, `l2_normalize` | Плотные вектора уже L2-нормализованы движком FlagEmbedding. Повторно нормализовать не нужно; косинусная близость равна скалярному произведению. Клиентское поле ни на что не влияет. |
 | `metric` | `distance`, `similarity`, `similarity_metric` | Служба возвращает вектора, а не результаты поиска. Для сравнения используйте `cosine` (эквивалентно `dot` для нормализованных векторов). Другие метрики сервер не считает. |
-| `timeout` | `request_timeout`, `read_timeout` | Рекомендуется от 60 секунд: первая загрузка моделей на GPU может занять несколько минут. При занятой модели приходят `503` с кодом `warming_up`, `indexing` или `search` — клиент должен повторить запрос. |
-| `concurrency` | `max_concurrency`, `parallel`, `workers` | Фактически один расчёт на GPU одновременно. Параллельные запросы могут получить `503` и требуют повтора. Для массовой индексации используйте `bulk=true` и очередь на стороне клиента. |
+| `timeout` | `request_timeout`, `read_timeout` | Рекомендуется от 60 секунд: первая загрузка моделей на GPU может занять несколько минут, а занятость GPU клиент переживает ожиданием в очереди. Пока идёт прогрев, приходит `503` с кодом `warming_up` и `Retry-After: 15` — этот запрос нужно повторить. |
+| `concurrency` | `max_concurrency`, `parallel`, `workers` | Фактически один расчёт на GPU одновременно; параллельные запросы ждут своей очереди, а не получают `503`. Для массовой индексации задавайте `batch_size` и очередь на стороне клиента. |
 
 ### Что задаётся на сервере
 
@@ -216,7 +213,7 @@ curl -s -X POST http://127.0.0.1:60174/v1/embeddings \
 Готовый пример лежит в `onesmcp-embeddings.service`. Установка:
 
 ```bash
-uv tool install --from git+https://github.com/grevinden/onesmcp-embeddings@v0.1.9 \
+uv tool install --from git+https://github.com/grevinden/onesmcp-embeddings@v0.1.10 \
     onesmcp-embeddings-linux
 mkdir -p ~/.config/systemd/user
 cp onesmcp-embeddings.service ~/.config/systemd/user/
@@ -302,14 +299,13 @@ docker build -t onesmcp-embeddings:local .
 ```bash
 docker run --rm --gpus all -p 127.0.0.1:80:80 \
   -v "$HOME/.cache/huggingface:/root/.cache/huggingface" \
-  ghcr.io/grevinden/onesmcp-embeddings:0.1.9
+  ghcr.io/grevinden/onesmcp-embeddings:0.1.10
 ```
 
 Внутренний порт можно изменить переменной `ONESMCP_EMBEDDINGS_PORT`. В образе
 выставлен `ONESMCP_EMBEDDINGS_AUTO_DOWNLOAD=1`: при первом старте модели
 скачиваются сами, а если веса уже есть в кэше — повторно не загружаются.
-Ход загрузки видно на титульной странице `/`: процент, имя репозитория и
-объём скачанного; для готовых моделей показывается «уже в кэше». Образ
+Прогресс скачивания отдаётся блоком `download` в `/stats`. Образ
 предназначен только для NVIDIA GPU, запуск требует `nvidia-container-toolkit`
 и `--gpus all`; без видеокарты расчёт эмбеддингов запрещён. Для доступа из LAN
 замените
@@ -337,7 +333,10 @@ curl -s http://127.0.0.1/v1/models
 | `MCP_EMBEDDINGS_RERANK_BATCH` | `32` | батч реранкера |
 | `ONESMCP_EMBEDDINGS_HOST` | `127.0.0.1` | адрес слушателя |
 | `ONESMCP_EMBEDDINGS_PORT` | `60174` | порт слушателя |
+| `ONESMCP_EMBEDDINGS_WARMUP` | `1` | выполнять прогрев модели при старте; `0` — только по первому запросу |
 | `ONESMCP_EMBEDDINGS_WARMUP_RETRY_SECONDS` | `30` | пауза между повторными прогревами после сбоя; `0` — не повторять |
+| `ONESMCP_EMBEDDINGS_GPU_LOCK_TTL` | `1800` | сколько секунд держится замок расчёта, если процесс завис |
+| `ONESMCP_EMBEDDINGS_GPU_LOCK_CHECK_INTERVAL` | `0.02` | как часто ждущий запрос проверяет очередь, секунды |
 | `ONESMCP_GPU_REQUIRED` | `0` | запретить CPU без заголовка `x-onesmcp-compute-processor` |
 | `ONESMCP_COMPUTE_PASS` | `` | объявлено для совместимости, не проверяется |
 | `ONESMCP_COMPUTE_SESSION` | — | не используется: адресат расчёта один |
@@ -355,8 +354,9 @@ export ONESMCP_EMBEDDINGS_AUTO_DOWNLOAD=0
 - пустой список текстов — не ошибка: `200` и пустой результат, без расчёта на GPU;
 - отдельного лимита на длину текста нет: длиннее `max_tokens` (8192) токенизатор обрезает;
 - `gzip` разбирается только для `/rerank`;
-- при занятой модели ответ `503` с кодом `warming_up`, `indexing` или `search`
-  (если держатель неизвестен — `busy`) и заголовком `Retry-After`;
+- занятость GPU запрос не отклоняет: он ждёт своей очереди под cashews-замком;
+- пока модель прогревается, ответ `503` с кодом `warming_up` и заголовком
+  `Retry-After: 15`; этот запрос нужно повторить;
 - при отсутствии GPU и `ONESMCP_GPU_REQUIRED=1` — `503 gpu_required`, в том числе для `/rerank`;
 - при нехватке весов в кэше — `500 model_files_missing` (отличается от `engine_failed`).
 
@@ -373,7 +373,7 @@ uv run python -m onesmcp_embeddings_linux
 Результаты последнего прогона — в [`docs/LOAD_TEST.md`](docs/LOAD_TEST.md);
 эталоны лежат в `tests/fixtures/`.
 
-Версии фиксируются тегами `vX.Y.Z`. Текущая версия — `0.1.9`. Она хранится
+Версии фиксируются тегами `vX.Y.Z`. Текущая версия — `0.1.10`. Она хранится
 только в `onesmcp_embeddings_linux/__init__.py`, а `pyproject.toml` читает её
 оттуда через `[tool.hatch.version]`.
 

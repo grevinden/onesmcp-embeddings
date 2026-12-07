@@ -1,5 +1,10 @@
 # -*- coding: utf-8 -*-
-"""Движок: одна bge-m3 и один реранкер на процесс, один замок расчёта."""
+"""Движок: одна bge-m3 и один реранкер на процесс.
+
+Сериализацию расчёта наедине с GPU обеспечивает внешний гейт
+(``api.py`` на замке cashews): движок отвечает за модели, точный расчёт
+и отметку ``busy_with`` для телеметрии, но не за очередь запросов.
+"""
 from __future__ import annotations
 
 import logging
@@ -8,30 +13,22 @@ import threading
 import time
 from contextlib import contextmanager
 from dataclasses import dataclass
-from typing import Any, Generator, Iterable
+from typing import Any, Generator
 
 from .config import Settings
 from .model_files import snapshot_kwargs
 from .protocol import (
     CPU_COMPUTE_FORBIDDEN_MESSAGE,
     ENGINE_FAILED_CODE,
-    INDEXING_CODE,
     MODEL_FILES_MISSING_CODE,
-    SEARCH_CODE,
     WARMING_UP_CODE,
     RerankGroup,
     processor_allowed,
 )
 
-_BUSY_MESSAGES = {
-    WARMING_UP_CODE: "Модель поиска ещё поднимается, повторите запрос.",
-    INDEXING_CODE: "Служба эмбеддингов занята расчётом индекса, повторите запрос.",
-    SEARCH_CODE: "Модель поиска занята соседним запросом, повторите запрос.",
-}
-_UNKNOWN_BUSY_MESSAGE = "Модель поиска сейчас занята, повторите запрос."
 log = logging.getLogger("onesmcp_embeddings_linux")
 MODEL_FILES_MISSING_MESSAGE = (
-    "Файлов модели поиска нет в кэше, а скачивать их службе запрещено. "
+    "Файлов модели поиска нет в кэхе, а скачивать их службе запрещено. "
     "Загрузите модели заранее в HF_HOME и перезапустите службу."
 )
 # Пауза между заходами прогрева: сбой сети или ещё не докачанные веса не должны
@@ -40,12 +37,6 @@ WARMUP_PAUSE_SECONDS = 30.0
 WARMUP_MAX_PAUSE_SECONDS = 300.0
 # Плотный вектор bge-m3 фиксирован: 1024 значения, урезать его нельзя.
 EMBEDDING_DIMENSIONS = 1024
-
-
-class BusyError(RuntimeError):
-    def __init__(self, message: str, *, holder: str | None = None) -> None:
-        super().__init__(message)
-        self.holder = holder
 
 
 class FailedError(RuntimeError):
@@ -145,9 +136,13 @@ class _CrossEncoder:
 class EmbeddingsEngine:
     def __init__(self, settings: Settings) -> None:
         self.settings = settings
-        self._lock = threading.Lock()
-        self._init_lock = threading.Lock()
+        # busy_with: чем занят расчёт прямо сейчас ("indexing"/"search"/...).
+        # Расчёт сериализован гейтом, поэтому метка — простая переменная:
+        # пересечения двух расчётов внутри процесса не бывает.
         self._holder: str | None = None
+        # Флаг фонового прогрева: он живёт в lifespan сервера, движок хранит
+        # его только чтобы показать состояние в /stats и не спорить с запросами.
+        self._warming = False
         self._model_used = False
         self._rerank_used = False
         self._model_error: str | None = None
@@ -159,6 +154,7 @@ class EmbeddingsEngine:
         self._device = settings.device
         self._downloads: dict[str, dict[str, Any]] = {}
         self._download_lock = threading.Lock()
+        self._init_lock = threading.Lock()
         self._started = time.time()
 
     # ---------- состояние ----------
@@ -198,6 +194,7 @@ class EmbeddingsEngine:
             "device": self._device,
             "model_name": self.settings.model,
             "busy_with": self._holder,
+            "warming": self._warming,
             "model_error": self._model_error,
             "warmup_attempts": self._warmup_attempts,
             "warmup_retry_at": self._warmup_retry_at,
@@ -310,47 +307,57 @@ class EmbeddingsEngine:
             log.debug("не удалось посчитать токены", exc_info=True)
             return 0
 
-    # ---------- замок ----------
+    # ---------- состояние готовности ----------
+    @property
+    def model_ready(self) -> bool:
+        """Модель эмбеддингов загружена и хотя бы раз посчитала."""
+        return self._model_used
+
+    @property
+    def warming(self) -> bool:
+        """Фоновый прогрев идёт: попытки или паузы между ними не закончились."""
+        return self._warming
+
+    def begin_warmup(self) -> None:
+        self._warming = True
+
+    def end_warmup(self) -> None:
+        self._warming = False
+        self._warmup_retry_at = None
+
+    @property
+    def reranker_failed(self) -> bool:
+        """Отказ реранкера зафиксирован: повторять подготовку бессмысленно."""
+        return self._reranker_failed
+
+    def mark_reranker_failed(self) -> None:
+        """Реранкер упал на настоящем запросе — больше его не поднимаем."""
+        self._reranker_failed = True
+
+    def schedule_retry(self, delay: float) -> None:
+        """Когда служба ждёт следующую попытку прогрева (видно в ``/stats``)."""
+        self._warmup_retry_at = time.time() + delay
+
+    # ---------- расчёт ----------
     @contextmanager
-    def _gpu(
-        self, *, bulk: bool, degradable: bool = False, warming: bool = False
-    ) -> Generator[None, None, None]:
-        if bulk:
-            acquired = self._lock.acquire()
-            budget = -1.0
-        elif warming:
-            acquired = self._lock.acquire(timeout=15.0)
-            budget = 15.0
-        elif degradable:
-            acquired = self._lock.acquire(timeout=1.0)
-            budget = 1.0
-        else:
-            holder = self._holder or ""
-            timeout = 15.0 if holder == WARMING_UP_CODE else 1.0
-            budget = timeout
-            acquired = self._lock.acquire(timeout=timeout)
-        if not acquired:
-            holder = self._holder
-            raise BusyError(
-                _BUSY_MESSAGES.get(holder or "", _UNKNOWN_BUSY_MESSAGE), holder=holder
-            )
-        if warming:
-            self._holder = WARMING_UP_CODE
-        elif bulk:
-            self._holder = INDEXING_CODE
-        else:
-            self._holder = SEARCH_CODE
+    def holder(self, code: str | None) -> Generator[None, None, None]:
+        """Отметка ``busy_with`` на время расчёта (для ``/stats`` и панели).
+
+        Отметка вкладывается: прогрев помечает себя ``warming_up``, а внутренний
+        вызов расчёта после завершения восстанавливает внешнюю метку.
+        """
+        previous = self._holder
+        self._holder = code
         try:
             yield
         finally:
-            self._holder = None
-            self._lock.release()
+            self._holder = previous
 
     @contextmanager
     def _translated(self, *, marks_model: bool = True) -> Generator[None, None, None]:
         try:
             yield
-        except (BusyError, CpuComputeForbidden):
+        except CpuComputeForbidden:
             raise
         except Exception as error:
             explained = _explain(error)
@@ -371,7 +378,6 @@ class EmbeddingsEngine:
         ):
             raise CpuComputeForbidden(CPU_COMPUTE_FORBIDDEN_MESSAGE)
 
-    # ---------- модели ----------
     def _ensure_embedder(self, headers: Any) -> Any:
         self._check_cpu(headers)
         if self._embedder is not None:
@@ -414,31 +420,28 @@ class EmbeddingsEngine:
                 log.info("реранкер загружен: %s на %s", self.settings.rerank_model, device)
         return self._reranker
 
-    # ---------- расчёт ----------
     def encode(
         self,
         texts: list[str],
         *,
         batch_size: int,
-        bulk: bool,
         headers: Any,
-        warming: bool = False,
     ) -> list[list[float]]:
+        """Плотные векторы. Захват замка GPU — на совести вызывающего гейта."""
         # Пустой список — не ошибка расчёта: FlagEmbedding на нём падает с
         # AttributeError. Отвечаем пустым результатом, не занимая GPU.
         if not texts:
             return []
-        with self._gpu(bulk=bulk, warming=warming):
-            with self._translated():
-                embedder = self._ensure_embedder(headers)
-                result = embedder.encode(
-                    texts,
-                    batch_size=batch_size,
-                    max_length=self.settings.max_tokens,
-                    return_dense=True,
-                    return_sparse=False,
-                    return_colbert_vecs=False,
-                )
+        with self._translated():
+            embedder = self._ensure_embedder(headers)
+            result = embedder.encode(
+                texts,
+                batch_size=batch_size,
+                max_length=self.settings.max_tokens,
+                return_dense=True,
+                return_sparse=False,
+                return_colbert_vecs=False,
+            )
         vectors = [[float(value) for value in row] for row in result["dense_vecs"]]
         self._model_used = True
         self._model_error = None
@@ -449,23 +452,22 @@ class EmbeddingsEngine:
         texts: list[str],
         *,
         batch_size: int,
-        bulk: bool,
         headers: Any,
     ) -> list[HybridVector]:
-        # См. encode(): пустой батч не должен доходить до FlagEmbedding.
+        """См. encode(): захват замка GPU — вне движка."""
+        # Пустой батч не должен доходить до FlagEmbedding (см. encode).
         if not texts:
             return []
-        with self._gpu(bulk=bulk):
-            with self._translated():
-                embedder = self._ensure_embedder(headers)
-                result = embedder.encode(
-                    texts,
-                    batch_size=batch_size,
-                    max_length=self.settings.max_tokens,
-                    return_dense=True,
-                    return_sparse=True,
-                    return_colbert_vecs=False,
-                )
+        with self._translated():
+            embedder = self._ensure_embedder(headers)
+            result = embedder.encode(
+                texts,
+                batch_size=batch_size,
+                max_length=self.settings.max_tokens,
+                return_dense=True,
+                return_sparse=True,
+                return_colbert_vecs=False,
+            )
         vectors = [
             HybridVector(
                 dense=[float(value) for value in dense],
@@ -478,51 +480,46 @@ class EmbeddingsEngine:
         self._model_error = None
         return vectors
 
-    def rerank_many(
-        self,
-        groups: list[RerankGroup],
-        *,
-        warming: bool = False,
-        headers: Any = None,
-    ) -> tuple[list[dict[str, float]] | None, bool]:
+    def prepare_reranker(
+        self, headers: Any = None, *, warming: bool = False
+    ) -> _CrossEncoder | None:
+        """Поднять реранкер вне замка GPU; ``None`` — переоценка недоступна.
+
+        Отказ подготовиться (веса докачиваются) не липкий при прогреве:
+        следующий заход имеет шанс.
+        """
         try:
-            reranker = self._ensure_reranker(headers)
+            return self._ensure_reranker(headers)
         except CpuComputeForbidden:
             # Запрет CPU — это не поломка реранкера: липкий флаг не ставим.
             raise
         except Exception:
             log.exception("не удалось подготовить реранкер")
-            # Ошибка прогрева не липкая: веса могли ещё докачиваться, и
-            # следующий заход (или первый настоящий запрос) имеет шанс.
             if not warming:
                 self._reranker_failed = True
-            return None, False
-        if reranker is None:
-            return None, False
-        try:
-            with self._gpu(bulk=False, degradable=not warming, warming=warming):
-                with self._translated(marks_model=False):
-                    all_scores: list[dict[str, float]] = []
-                    for group in groups:
-                        pairs = [[group.query, text] for _, text in group.candidates]
-                        values = reranker.compute_score(
-                            pairs,
-                            max_length=self.settings.rerank_max_length,
-                            batch_size=self.settings.rerank_batch,
-                        )
-                        all_scores.append(
-                            {
-                                candidate_id: float(value)
-                                for (candidate_id, _), value in zip(group.candidates, values)
-                            }
-                        )
-        except FailedError as error:
-            log.warning("реранкинг недоступен: %s", error)
-            if not warming:
-                self._reranker_failed = True
-            return None, False
+            return None
+
+    def rerank_compute(
+        self, reranker: _CrossEncoder, groups: list[RerankGroup]
+    ) -> list[dict[str, float]]:
+        """Оценки групп; захват замка GPU — на совести вызывающего гейта."""
+        with self._translated(marks_model=False):
+            all_scores: list[dict[str, float]] = []
+            for group in groups:
+                pairs = [[group.query, text] for _, text in group.candidates]
+                values = reranker.compute_score(
+                    pairs,
+                    max_length=self.settings.rerank_max_length,
+                    batch_size=self.settings.rerank_batch,
+                )
+                all_scores.append(
+                    {
+                        candidate_id: float(value)
+                        for (candidate_id, _), value in zip(group.candidates, values)
+                    }
+                )
         self._rerank_used = True
-        return all_scores, True
+        return all_scores
 
     def _model_repos(self) -> list[str]:
         repos = [self.settings.model]
@@ -611,51 +608,34 @@ class EmbeddingsEngine:
             log.exception("подготовка моделей не удалась")
         else:
             try:
-                self.encode(
-                    ["прогрев"], batch_size=1, bulk=False, headers={}, warming=True
-                )
+                with self.holder(WARMING_UP_CODE):
+                    self.encode(["прогрев"], batch_size=1, headers={})
             except Exception:
                 log.exception("прогрев модели эмбеддингов не удался")
         try:
-            reranker = self._ensure_reranker({})
+            reranker = self.prepare_reranker({}, warming=True)
         except CpuComputeForbidden:
             log.info("переоценка на CPU запрещена — реранкер не загружаем")
-        except Exception:
-            log.exception("прогрев реранкера не удался")
         else:
             if reranker is not None:
                 try:
-                    self.rerank_many(
-                        [RerankGroup("прогрев", [("warmup", "прогрев переоценщика выдачи")])],
-                        warming=True,
-                        headers={},
-                    )
+                    with self.holder(WARMING_UP_CODE):
+                        self.rerank_compute(
+                            reranker,
+                            [RerankGroup("прогрев", [("warmup", "прогрев переоценщика выдачи")])],
+                        )
                 except Exception:
                     log.exception("прогрев реранкера не удался")
         return self._model_used
 
-    def warm_up_until_ready(
-        self,
-        *,
-        pause: float = WARMUP_PAUSE_SECONDS,
-        max_pause: float = WARMUP_MAX_PAUSE_SECONDS,
-    ) -> None:
-        """Греть модель, пока она не поднимется; ``pause <= 0`` — один заход."""
-        if self.warm_up() or pause <= 0:
-            return
-        delay = pause
-        while True:
-            self._warmup_retry_at = time.time() + delay
-            log.warning(
-                "прогрев не удался, попытка %s; следующая через %.0f с",
-                self._warmup_attempts,
-                delay,
-            )
-            time.sleep(delay)
-            if self.warm_up():
-                break
-            delay = min(max_pause, delay * 2)
-        self._warmup_retry_at = None
+    def warmup_pause(self, attempt: int, *, pause: float, max_pause: float) -> float:
+        """Пауза перед следующим заходом прогрева: сбой сети или недокачанные
+        веса не должны оставлять службу без модели до перезапуска, поэтому
+        пауза растёт экспоненциально, но не выше ``max_pause``.
+        """
+        if pause <= 0:
+            return 0.0
+        return min(max_pause, pause * (2 ** max(0, attempt - 1)))
 
 
 def _explain(error: BaseException) -> str:

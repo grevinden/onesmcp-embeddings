@@ -1,14 +1,17 @@
 import json
-import threading
+import os
+import socket
+import subprocess
+import sys
+import time
+import urllib.error
 import urllib.request
-from dataclasses import replace
 
 import pytest
 
-from onesmcp_embeddings_linux.config import Settings
-from onesmcp_embeddings_linux.engine import BusyError
-from onesmcp_embeddings_linux.server import _busy, build_server
-from onesmcp_embeddings_linux.telemetry import Telemetry
+from onesmcp_embeddings_linux.api import busy_payload
+from onesmcp_embeddings_linux.protocol import error_code
+from onesmcp_embeddings_linux.telemetry import Telemetry, error_group
 
 
 def test_telemetry_counts_requests_errors_and_routes():
@@ -39,17 +42,71 @@ def test_telemetry_window_and_buckets_are_clamped():
     assert len(snapshot["history"]) == 120
 
 
-@pytest.fixture
-def running_server():
-    server, _ = build_server(replace(Settings(), host="127.0.0.1", port=0))
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
+def _free_port() -> int:
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        return int(sock.getsockname()[1])
+
+
+def _wait_ready(port: int, process: subprocess.Popen, log: str) -> None:
+    deadline = time.monotonic() + 60.0
+    while time.monotonic() < deadline:
+        if process.poll() is not None:
+            break
+        try:
+            with urllib.request.urlopen(
+                f"http://127.0.0.1:{port}/health", timeout=1
+            ) as response:
+                if response.status == 200:
+                    return
+        except OSError:
+            time.sleep(0.1)
+    tail = ""
     try:
-        yield server.server_address[1]
-    finally:
-        server.shutdown()
-        server.server_close()
-        thread.join()
+        with open(log, encoding="utf-8", errors="replace") as stream:
+            tail = stream.read()[-4000:]
+    except OSError:
+        pass
+    raise RuntimeError(
+        f"служба не поднялась, код={process.poll()}; журнал:\n{tail}"
+    )
+
+
+@pytest.fixture
+def running_server(tmp_path):
+    """Живая служба тем же путём, что у пользователя: uvicorn + NiceGUI.
+
+    ``ui.run`` — единственный способ поднять приложение: без него NiceGUI
+    отказывается стартовать, поэтому тесты запускают настоящую точку входа.
+    """
+    port = _free_port()
+    env = {
+        **os.environ,
+        "ONESMCP_EMBEDDINGS_HOST": "127.0.0.1",
+        "ONESMCP_EMBEDDINGS_PORT": str(port),
+        "ONESMCP_EMBEDDINGS_WARMUP": "0",
+    }
+    # NiceGUI считает себя в pytest и ждёт переменную экранного теста —
+    # дочернему процессу этот признак родителя не нужен.
+    env.pop("PYTEST_CURRENT_TEST", None)
+    log = str(tmp_path / "service.log")
+    with open(log, "wb") as stream:
+        process = subprocess.Popen(
+            [sys.executable, "-m", "onesmcp_embeddings_linux"],
+            env=env,
+            stdout=stream,
+            stderr=subprocess.STDOUT,
+        )
+        try:
+            _wait_ready(port, process, log)
+            yield port
+        finally:
+            process.terminate()
+            try:
+                process.wait(timeout=15)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait()
 
 
 def _get(port, path):
@@ -58,17 +115,16 @@ def _get(port, path):
 
 
 def test_dashboard_and_metrics_routes(running_server):
+    # `/` — редирект на дашборд; страницу рендерит NiceGUI, в HTML виден заголовок.
     status, page = _get(running_server, "/")
     assert status == 200
-    assert "canvas" in page
-    assert "/metrics" in page
-    assert "Параметры модели" in page
+    assert "one-s-mcp" in page
 
     status, body = _get(running_server, "/dashboard")
     assert status == 200
-    assert page == body
+    assert "one-s-mcp" in body
 
-    # Проба моделей дешёвая и в график не идёт: телеметрия остаётся той же.
+    # Проба моделей дешёвая и в телеметрию не идёт.
     status, models = _get(running_server, "/v1/models")
     assert status == 200
     cards = json.loads(models)["data"]
@@ -78,7 +134,7 @@ def test_dashboard_and_metrics_routes(running_server):
     assert cards[0]["parameters"]["embedding_dimensions"] == 1024
     assert cards[1]["role"] == "reranker"
 
-    # Ошибочный запрос попадает в телеметрию, а опросы дашборда — нет.
+    # Ошибочный запрос попадает в телеметрию, а опросы служебных — нет.
     request = urllib.request.Request(
         f"http://127.0.0.1:{running_server}/encode",
         data=b'{"texts":[1]}',
@@ -100,10 +156,82 @@ def test_dashboard_and_metrics_routes(running_server):
 
 
 def test_busy_reply_has_code_and_retry_after():
-    body, headers = _busy(BusyError("модель занята"))
-    assert body["code"] == "busy"
-    assert headers == {"Retry-After": "1"}
-
-    body, headers = _busy(BusyError("идёт прогрев", holder="warming_up"))
+    body, headers = busy_payload(None)
     assert body["code"] == "warming_up"
     assert headers == {"Retry-After": "15"}
+
+    body, headers = busy_payload("indexing")
+    assert body["code"] == "indexing"
+    assert headers == {"Retry-After": "1"}
+
+
+def test_error_code_reads_both_reply_shapes():
+    assert error_code({"error": "мало памяти", "code": "too_much"}) == "too_much"
+    assert (
+        error_code({"error": {"message": "мало", "type": "x", "code": "invalid_request_error"}})
+        == "invalid_request_error"
+    )
+    assert error_code({"error": "не найдено"}) is None
+    assert error_code("не словарь") is None
+    assert error_code(None) is None
+
+
+def test_error_groups():
+    assert error_group("warming_up", 503) == "queue"
+    assert error_group("busy", 503) == "queue"
+    assert error_group("too_much", 413) == "limits"
+    assert error_group("gpu_required", 503) == "gpu"
+    assert error_group("engine_failed", 500) == "engine"
+    assert error_group(None, 404) == "client"
+    assert error_group(None, 500) == "server"
+
+
+def test_telemetry_categorizes_failures_by_code_group_and_route():
+    telemetry = Telemetry()
+    telemetry.record("/encode", 5.0, 200, texts=3, body_bytes=120)
+    telemetry.record("/encode", 4.0, 503, code="search", texts=3, body_bytes=120)
+    telemetry.record("/v1/embeddings", 2.0, 400, code="too_much", body_bytes=9000000)
+    telemetry.record("/rerank", 1.0, 404)
+
+    snapshot = telemetry.snapshot()
+
+    assert snapshot["by_status"] == {"2xx": 1, "4xx": 2, "5xx": 1}
+    assert snapshot["error_codes"] == {"search": 1, "too_much": 1, "http_404": 1}
+    assert snapshot["errors_by_group"] == {"queue": 1, "limits": 1, "client": 1}
+    assert snapshot["routes"]["/encode"] == {
+        "requests": 2,
+        "errors": 1,
+        "error_percent": 50.0,
+        "avg_ms": 4.5,
+        "p95_ms": 5.0,
+    }
+    assert snapshot["routes"]["/rerank"]["error_percent"] == 100.0
+    by_path = {(entry["route"], entry["status"]): entry for entry in snapshot["recent_errors"]}
+    assert by_path[("/v1/embeddings", 400)]["code"] == "too_much"
+    assert by_path[("/v1/embeddings", 400)]["body_bytes"] == 9000000
+    assert by_path[("/encode", 503)]["texts"] == 3
+    # 404 без кода попадает в список как http-отказ без машинной метки.
+    assert by_path[("/rerank", 404)]["code"] is None
+
+
+def test_metrics_reports_failure_code_and_request_size(running_server):
+    payload = json.dumps({"texts": ["a"] * 3000}).encode("utf-8")
+    request = urllib.request.Request(
+        f"http://127.0.0.1:{running_server}/encode",
+        data=payload,
+        headers={"Content-Type": "application/json"},
+    )
+    with pytest.raises(urllib.error.HTTPError) as error:
+        urllib.request.urlopen(request)
+    assert error.value.code == 400
+
+    _, body = _get(running_server, "/metrics?window=60")
+    snapshot = json.loads(body)["telemetry"]
+
+    assert snapshot["error_codes"] == {"too_much": 1}
+    assert snapshot["errors_by_group"] == {"limits": 1}
+    failure = snapshot["recent_errors"][0]
+    assert failure["route"] == "/encode"
+    assert failure["status"] == 400
+    assert failure["texts"] == 3000
+    assert failure["body_bytes"] == len(payload)

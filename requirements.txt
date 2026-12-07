@@ -7,3 +7,7 @@ transformers>=5.10.1,<6
 numpy>=2,<3
 sentencepiece>=0.2
 huggingface-hub>=1.5,<3
+fastapi>=0.165.2
+uvicorn[http]>=0.55.0
+nicegui>=4.1.0
+cashews>=7.6.0

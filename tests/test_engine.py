@@ -1,7 +1,9 @@
+import asyncio
 import logging
 from typing import Any
 
 import pytest
+from nicegui import app
 
 from onesmcp_embeddings_linux.config import EMBEDDING_MAX_TOKENS, Settings, _env_float
 from onesmcp_embeddings_linux.engine import (
@@ -11,7 +13,8 @@ from onesmcp_embeddings_linux.engine import (
     FailedError,
     _CrossEncoder,
 )
-from onesmcp_embeddings_linux.protocol import MODEL_FILES_MISSING_CODE, RerankGroup
+from onesmcp_embeddings_linux.protocol import MODEL_FILES_MISSING_CODE
+from onesmcp_embeddings_linux.server import _warm_up_loop
 
 
 class _FakeTokenizer:
@@ -74,23 +77,22 @@ def test_empty_encode_returns_empty_without_touching_model(monkeypatch):
 
     monkeypatch.setattr(engine, "_ensure_embedder", _unexpected)
 
-    assert engine.encode([], batch_size=64, bulk=True, headers={}) == []
-    assert engine.encode_hybrid([], batch_size=64, bulk=True, headers={}) == []
+    assert engine.encode([], batch_size=64, headers={}) == []
+    assert engine.encode_hybrid([], batch_size=64, headers={}) == []
     assert called == []
 
 
 def test_reranker_failure_is_logged_and_disables_reranker(monkeypatch, caplog):
     engine = EmbeddingsEngine(Settings())
 
-    def _boom():
+    def _boom(headers=None):
         raise RuntimeError("модель не загрузилась")
 
     monkeypatch.setattr(engine, "_ensure_reranker", _boom)
 
     with caplog.at_level(logging.WARNING, logger="onesmcp_embeddings_linux"):
-        scores, available = engine.rerank_many([])
+        assert engine.prepare_reranker({}) is None
 
-    assert (scores, available) == (None, False)
     assert engine._reranker_failed is True
     assert "не удалось подготовить реранкер" in caplog.text
 
@@ -200,51 +202,84 @@ def test_cpu_forbidden_does_not_mark_reranker_failed():
     )
 
     with pytest.raises(CpuComputeForbidden):
-        engine.rerank_many([RerankGroup("q", [("1", "t")])], headers={})
+        engine.prepare_reranker({})
 
     # Запрет CPU — настройка, а не поломка весов: липкий флаг не ставим.
     assert engine._reranker_failed is False
 
 
-def test_warm_up_retries_until_model_loaded(monkeypatch):
-    engine = EmbeddingsEngine(Settings(rerank_mode="off"))
-    outcomes = [False, False, True]
-    calls: list[int] = []
+class _RetryEngine:
+    """Движок для проверки цикла прогрева в server._warm_up_loop."""
 
-    def _fake_warm_up() -> bool:
-        calls.append(engine._warmup_attempts)
-        engine._warmup_attempts += 1
-        return outcomes.pop(0)
+    def __init__(self, outcomes: list[bool]) -> None:
+        self._outcomes = list(outcomes)
+        self.model_ready = False
+        self.warming = False
+        self.calls = 0
+        self.pauses: list[float] = []
+        self.retry_is_set = False
 
-    monkeypatch.setattr(engine, "warm_up", _fake_warm_up)
-    sleeps: list[float] = []
-    monkeypatch.setattr(
-        "onesmcp_embeddings_linux.engine.time.sleep",
-        lambda seconds: sleeps.append(seconds),
-    )
+    def begin_warmup(self) -> None:
+        self.warming = True
 
-    engine.warm_up_until_ready(pause=10.0, max_pause=25.0)
+    def end_warmup(self) -> None:
+        self.warming = False
+        self.retry_is_set = False
 
-    assert len(calls) == 3
+    def warm_up(self) -> bool:
+        self.calls += 1
+        self.model_ready = self._outcomes.pop(0)
+        return self.model_ready
+
+    def warmup_pause(self, attempt: int, *, pause: float, max_pause: float) -> float:
+        if pause <= 0:
+            return 0.0
+        return min(max_pause, pause * (2 ** max(0, attempt - 1)))
+
+    def schedule_retry(self, delay: float) -> None:
+        self.pauses.append(delay)
+        self.retry_is_set = True
+
+
+def _run_warm_up_loop(engine: _RetryEngine, retry_seconds: float) -> None:
+    had_gate = hasattr(app.state, "gpu_gate")
+    gate = getattr(app.state, "gpu_gate", None)
+
+    async def _gate(work):
+        return work()
+
+    app.state.gpu_gate = _gate
+    try:
+        asyncio.run(
+            _warm_up_loop(engine, Settings(warmup_retry_seconds=retry_seconds))
+        )
+    finally:
+        if had_gate:
+            app.state.gpu_gate = gate
+        else:
+            del app.state.gpu_gate
+
+
+def test_warm_up_loop_retries_until_model_ready():
+    engine = _RetryEngine([False, False, True])
+
+    _run_warm_up_loop(engine, retry_seconds=0.001)
+
+    assert engine.calls == 3
     # Первый заход без паузы, дальше пауза растёт вдвое до верхней границы.
-    assert sleeps == [10.0, 20.0]
-    assert engine._warmup_retry_at is None
+    assert engine.pauses[:2] == pytest.approx([0.001, 0.002])
+    assert engine.warming is False
+    assert engine.retry_is_set is False
 
 
-def test_warm_up_retry_can_be_switched_off(monkeypatch):
-    engine = EmbeddingsEngine(Settings(rerank_mode="off"))
-    calls: list[int] = []
-    monkeypatch.setattr(engine, "warm_up", lambda: calls.append(1) or False)
-    sleeps: list[float] = []
-    monkeypatch.setattr(
-        "onesmcp_embeddings_linux.engine.time.sleep",
-        lambda seconds: sleeps.append(seconds),
-    )
+def test_warm_up_retry_can_be_switched_off():
+    engine = _RetryEngine([False, False])
 
-    engine.warm_up_until_ready(pause=0)
+    _run_warm_up_loop(engine, retry_seconds=0.0)
 
-    assert calls == [1]
-    assert sleeps == []
+    assert engine.calls == 1
+    assert engine.pauses == []
+    assert engine.warming is False
 
 
 def test_warm_up_records_preparation_failure_and_survives(monkeypatch):
@@ -278,10 +313,10 @@ def test_reranker_failure_during_warmup_is_not_sticky(monkeypatch):
 
     monkeypatch.setattr(engine, "_ensure_reranker", _broken)
 
-    assert engine.rerank_many([], warming=True) == (None, False)
+    assert engine.prepare_reranker({}, warming=True) is None
     # Прогрев — не работа с пользователем: сбой не выключает реранкер навсегда.
     assert engine._reranker_failed is False
 
-    assert engine.rerank_many([]) == (None, False)
+    assert engine.prepare_reranker({}) is None
     assert engine._reranker_failed is True
 

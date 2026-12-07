@@ -1,13 +1,14 @@
 # -*- coding: utf-8 -*-
-"""Тело запросов/ответов и пределы — по mcp_embeddings/routes.py поставки."""
+"""Тело запросов/ответов и пределы — по mcp_embeddings/routes.py поставки.
+
+Здесь только разбор/сборка данных без привязки к HTTP-транспортy: читает и
+отправляет ``api.py`` (FastAPI), а коды и пределы остаются общими.
+"""
 from __future__ import annotations
 
-import gzip
-import io
 import json
 import time
 from dataclasses import dataclass
-from http.server import BaseHTTPRequestHandler
 from typing import Any
 
 MAX_TEXTS = 2048
@@ -27,8 +28,9 @@ SEARCH_CODE = "search"
 BUSY_CODE = "busy"
 
 # Сколько клиенту подождать перед повтором: прогрев идёт минутами, а очередь
-# поиска/индексации на одном замке рассасывается за секунды.
-RETRY_AFTER_SECONDS = {WARMING_UP_CODE: 15, INDEXING_CODE: 1, SEARCH_CODE: 1}
+# расчёта на одном замке рассасывается сама, поэтому другим занятиям хватает
+# секунды (``WARMING_UP_CODE`` — единственный случай, где смысл ждать дольше).
+RETRY_AFTER_SECONDS = {WARMING_UP_CODE: 15}
 
 CPU_COMPUTE_FORBIDDEN_MESSAGE = (
     "Серверу нечем считать отпечатки: видеокарта недоступна, "
@@ -59,47 +61,18 @@ def plural_text(count: int) -> str:
     return "текстов"
 
 
-def _record(handler: BaseHTTPRequestHandler, status: int) -> None:
-    telemetry = getattr(handler, "telemetry", None)
-    if telemetry is None:
-        return
-    started = getattr(handler, "_started", None)
-    elapsed = 0.0 if started is None else (time.monotonic() - started) * 1000
-    telemetry.record(getattr(handler, "_route", "?"), elapsed, status)
-
-
-def send_json(
-    handler: BaseHTTPRequestHandler,
-    status: int,
-    payload: Any,
-    *,
-    headers: dict[str, str] | None = None,
-) -> None:
-    data = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-    handler.send_response(status)
-    handler.send_header("Content-Type", "application/json; charset=utf-8")
-    handler.send_header("Content-Length", str(len(data)))
-    for key, value in (headers or {}).items():
-        handler.send_header(key, value)
-    handler.end_headers()
-    handler.wfile.write(data)
-    _record(handler, status)
-
-
-def send_text(
-    handler: BaseHTTPRequestHandler,
-    status: int,
-    body: str,
-    *,
-    content_type: str = "text/html; charset=utf-8",
-) -> None:
-    data = body.encode("utf-8")
-    handler.send_response(status)
-    handler.send_header("Content-Type", content_type)
-    handler.send_header("Content-Length", str(len(data)))
-    handler.end_headers()
-    handler.wfile.write(data)
-    _record(handler, status)
+def error_code(payload: Any) -> str | None:
+    """Машинный код отказа из тела ответа обоих форматов (legacy и OpenAI)."""
+    if isinstance(payload, dict):
+        code = payload.get("code")
+        if isinstance(code, str):
+            return code
+        inner = payload.get("error")
+        if isinstance(inner, dict):
+            code = inner.get("code")
+            if isinstance(code, str):
+                return code
+    return None
 
 
 def too_much(reason: str) -> dict[str, Any]:
@@ -115,85 +88,12 @@ def too_many(count: int) -> dict[str, Any] | None:
     )
 
 
-def _discard(handler: BaseHTTPRequestHandler, length: int) -> None:
-    """Сбросить непринятое тело, чтобы соединение осталось пригодным."""
-    while length > 0:
-        chunk = handler.rfile.read(min(length, 65536))
-        if not chunk:
-            break
-        length -= len(chunk)
-
-
-def read_raw(handler: BaseHTTPRequestHandler) -> bytes | dict[str, Any]:
-    """Сырое тело с потолком; при превышении возвращает готовый отказ."""
-    encoding = handler.headers.get("Transfer-Encoding", "").strip().lower()
-    if encoding == "chunked":
-        parts: list[bytes] = []
-        size = 0
-        too_large = False
-        while True:
-            line = handler.rfile.readline().strip()
-            try:
-                chunk_size = int(line.split(b";", 1)[0], 16)
-            except ValueError:
-                raise BadRequest("плохой JSON-запрос")
-            if chunk_size == 0:
-                handler.rfile.readline()
-                break
-            size += chunk_size
-            if size > MAX_PLAIN_BODY:
-                too_large = True
-            if too_large:
-                _discard(handler, chunk_size)
-            else:
-                parts.append(handler.rfile.read(chunk_size))
-            handler.rfile.read(2)
-        if too_large:
-            return too_much(f"тело запроса больше предела {MAX_PLAIN_BODY} байт")
-        return b"".join(parts)
-
-    raw_length = handler.headers.get("Content-Length", "0")
-    try:
-        length = int(raw_length)
-    except ValueError:
-        raise BadRequest("плохой JSON-запрос")
-    if length < 0:
-        raise BadRequest("плохой JSON-запрос")
-    if length > MAX_PLAIN_BODY:
-        _discard(handler, length)
-        return too_much(f"тело запроса больше предела {MAX_PLAIN_BODY} байт")
-    return handler.rfile.read(length)
-
-
-def body_json(handler: BaseHTTPRequestHandler) -> Any | dict[str, Any]:
-    """Тело /rerank: сжатое разжимаем по заголовку, как в orig."""
-    raw = read_raw(handler)
-    if isinstance(raw, dict):
-        return raw
-    if handler.headers.get("content-encoding", "").strip().lower() == "gzip":
-        try:
-            with gzip.GzipFile(fileobj=io.BytesIO(raw)) as stream:
-                plain = stream.read(MAX_PLAIN_BODY + 1)
-        except (OSError, EOFError):
-            return {"error": "сжатое тело не разжалось"}
-        if len(plain) > MAX_PLAIN_BODY:
-            return too_much("сжатое тело разворачивается сверх предела")
-        raw = plain
+def decode_json(raw: bytes) -> Any:
+    """Разбор JSON-тела: плохой JSON — отдельное исключение маршрута."""
     try:
         return json.loads(raw.decode("utf-8"))
-    except (ValueError, UnicodeDecodeError):
-        return {"error": "плохой JSON-запрос"}
-
-
-def parse_json(handler: BaseHTTPRequestHandler) -> Any | dict[str, Any]:
-    """Тело /encode и /encode_hybrid: сжатие НЕ принимаем, как в orig."""
-    raw = read_raw(handler)
-    if isinstance(raw, dict):
-        return raw
-    try:
-        return json.loads(raw.decode("utf-8"))
-    except (ValueError, UnicodeDecodeError):
-        return {"error": "плохой JSON-запрос"}
+    except (ValueError, UnicodeDecodeError) as error:
+        raise BadRequest("плохой JSON-запрос") from error
 
 
 def parse_encode(obj: Any) -> tuple[list[str], int, bool]:
@@ -265,29 +165,21 @@ def parse_openai_embeddings(obj: Any) -> tuple[list[str], str]:
     return texts, encoding
 
 
-def send_openai_error(
-    handler: BaseHTTPRequestHandler,
-    status: int,
+def openai_error_payload(
     message: str,
     *,
     code: str = "invalid_request_error",
     error_type: str = "invalid_request_error",
     param: str | None = None,
-    headers: dict[str, str] | None = None,
-) -> None:
-    send_json(
-        handler,
-        status,
-        {
-            "error": {
-                "message": message,
-                "type": error_type,
-                "param": param,
-                "code": code,
-            }
-        },
-        headers=headers,
-    )
+) -> dict[str, Any]:
+    return {
+        "error": {
+            "message": message,
+            "type": error_type,
+            "param": param,
+            "code": code,
+        }
+    }
 
 
 def openai_models_payload(

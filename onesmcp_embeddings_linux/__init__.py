@@ -2,10 +2,10 @@
 
 # Единственный источник версии: её же читает hatchling при сборке пакета
 # ([tool.hatch.version] в pyproject.toml), поэтому метаданные и код не разъедутся.
-__version__ = "0.1.9"
+__version__ = "0.1.10"
 
-__all__ = ["Settings", "EmbeddingsEngine", "build_server", "main", "__version__"]
+__all__ = ["Settings", "EmbeddingsEngine", "build_app", "main", "__version__"]
 
 from .config import Settings
 from .engine import EmbeddingsEngine
-from .server import build_server, main
+from .server import build_app, main

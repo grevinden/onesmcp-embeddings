@@ -1,0 +1,550 @@
+# -*- coding: utf-8 -*-
+"""HTTP-слой службы: маршруты протокола на FastAPI (приложение NiceGUI).
+
+Wire-совместимость с mcp_embeddings — приоритет №1: коды, тела и пределы
+разносит ``protocol.py``, здесь только транспорт. Расчёт сериализуется одним
+замком ``locked`` из cashews: очередь ожидания без отсечения по времени,
+занятая карта не рождает ошибок — запрос просто ждёт своей очереди.
+"""
+from __future__ import annotations
+
+import asyncio
+import base64
+import gzip
+import io
+import json
+import struct
+import time
+from dataclasses import asdict
+from typing import Any, Awaitable, Callable
+
+from cashews import Cache
+from cashews.decorators import locked
+from fastapi import FastAPI, Request
+from fastapi.responses import RedirectResponse, Response
+
+from .config import Settings
+from .engine import CpuComputeForbidden, EmbeddingsEngine, FailedError
+from .protocol import (
+    GPU_REQUIRED_CODE,
+    MAX_PLAIN_BODY,
+    RETRY_AFTER_SECONDS,
+    WARMING_UP_CODE,
+    BadRequest,
+    decode_json,
+    error_code,
+    openai_error_payload,
+    openai_models_payload,
+    parse_encode,
+    parse_openai_embeddings,
+    parse_rerank,
+    too_many,
+    too_much,
+)
+from .telemetry import Telemetry
+
+# Один замок на процесс: mem:// живёт в текущем event loop, а служба и так
+# обслуживает расчёт по одному за раз.
+_gpu_cache = Cache()
+_gpu_cache.setup("mem://")
+
+# Метка занятия в /stats, пока запрос держит замок.
+ENCODE_HOLDER = "encode"
+RERANK_HOLDER = "rerank"
+
+
+class TooMuchBody(Exception):
+    """Тело запроса сверх предела: маршрут отвечает ``too_much`` (400)."""
+
+
+class Refusal(Exception):
+    """Готовый отказ разбора тела (как раньше возвращали парсеры старика)."""
+
+    def __init__(self, payload: dict[str, Any]) -> None:
+        super().__init__(str(payload))
+        self.payload = payload
+
+
+class BusyRefusal(Exception):
+    """Внутренний сигнал: маршрут отвечает 503 «занято/прогрев»."""
+
+    def __init__(self, payload: dict[str, Any], retry_after: str) -> None:
+        super().__init__(str(payload))
+        self.payload = payload
+        self.retry_after = retry_after
+
+
+def json_response(status: int, payload: Any, headers: dict[str, str] | None = None) -> Response:
+    """JSON в той же кодировке, что отдавал старый сервер (кириллица как есть)."""
+    data = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    return Response(
+        content=data,
+        status_code=status,
+        media_type="application/json; charset=utf-8",
+        headers=headers,
+    )
+
+
+def busy_payload(holder: str | None) -> tuple[dict[str, Any], dict[str, str]]:
+    """Тело и заголовки занятия GPU: стабильный код и Retry-After."""
+    code = holder or WARMING_UP_CODE
+    body: dict[str, Any] = {
+        "error": "Карта занята — расчёт встанет в очередь и дойдёт до дела.",
+        "code": code,
+    }
+    retry = RETRY_AFTER_SECONDS.get(code, 1)
+    return body, {"Retry-After": str(retry)}
+
+
+async def read_raw(request: Request) -> bytes:
+    """Тело с потолком MAX_PLAIN_BODY; сверх предела — отказ до чтения whole."""
+    declared = request.headers.get("content-length")
+    if declared is not None:
+        try:
+            length = int(declared)
+        except ValueError:
+            raise BadRequest("плохой JSON-запрос") from None
+        if length < 0:
+            raise BadRequest("плохой JSON-запрос")
+        if length > MAX_PLAIN_BODY:
+            raise TooMuchBody("тело запроса больше предела")
+    parts: list[bytes] = []
+    size = 0
+    async for chunk in request.stream():
+        size += len(chunk)
+        if size > MAX_PLAIN_BODY:
+            raise TooMuchBody("тело запроса больше предела")
+        parts.append(chunk)
+    # Маршрут прочитал тело до конца — размер нужен телеметрии.
+    raw = b"".join(parts)
+    request.state.body_size = len(raw)
+    return raw
+
+
+async def plain_body(request: Request) -> Any:
+    """Тело /encode и /encode_hybrid: сжатие НЕ принимаем, как в orig."""
+    raw = await read_raw(request)
+    try:
+        return decode_json(raw)
+    except BadRequest as error:
+        raise Refusal({"error": str(error)}) from error
+
+
+async def rerank_body(request: Request) -> Any:
+    """Тело /rerank: сжатое разжимаем по заголовку, как в orig."""
+    raw = await read_raw(request)
+    if request.headers.get("content-encoding", "").strip().lower() == "gzip":
+        try:
+            with gzip.GzipFile(fileobj=io.BytesIO(raw)) as stream:
+                plain = stream.read(MAX_PLAIN_BODY + 1)
+        except (OSError, EOFError):
+            raise Refusal({"error": "сжатое тело не разжалось"}) from None
+        if len(plain) > MAX_PLAIN_BODY:
+            raise Refusal(too_much("сжатое тело разворачивается сверх предела"))
+        raw = plain
+    try:
+        return decode_json(raw)
+    except BadRequest as error:
+        raise Refusal({"error": str(error)}) from error
+
+
+# ---------- гейт GPU ----------
+# Замок сериализует расчёт: ожидание без таймаута и без ошибок (проверено на
+# cashews 7.6: пик параллельных = 1, FIFO, исключение из-под замка пробрасывается).
+# TTL переживает самый длинный батч; блокирующий PyTorch уходит в to_thread.
+def _gpu_gate_factory(settings: Settings) -> Callable[..., Awaitable[Any]]:
+    @locked(
+        _gpu_cache,
+        ttl=settings.gpu_lock_ttl,
+        key="gpu",
+        wait=True,
+        check_interval=settings.gpu_lock_check_interval,
+    )
+    async def on_gpu(work: Callable[[], Any]) -> Any:
+        return await asyncio.to_thread(work)
+
+    return on_gpu
+
+
+def engine_busy(engine: EmbeddingsEngine) -> bool:
+    """Прогрев ещё идёт, а модель не готова: считаем не раньше времени."""
+    return engine.warming and not engine.model_ready
+
+
+# ---------- карточки моделей ----------
+def model_cards(engine: EmbeddingsEngine) -> list[dict[str, Any]]:
+    """Карточки /v1/models с текущими параметрами расчёта (как у предка)."""
+    params = engine.model_parameters()
+    settings = engine.settings
+    cards: list[dict[str, Any]] = [
+        {
+            "id": settings.model,
+            "role": "embedding",
+            "context_length": params["context_length"],
+            "max_tokens": params["context_length"],
+            "dimensions": params["embedding_dimensions"],
+            "device": params["device"],
+            "fp16": params["fp16"],
+            "parameters": {
+                "model": settings.model,
+                "context_length": params["context_length"],
+                "max_tokens": params["context_length"],
+                "dimensions": params["embedding_dimensions"],
+                "embedding_dimensions": params["embedding_dimensions"],
+                "device": params["device"],
+                "fp16": params["fp16"],
+            },
+        }
+    ]
+    reranker: dict[str, Any] = {
+        "id": settings.rerank_model,
+        "role": "reranker",
+        "enabled": params["rerank_mode"] != "off",
+        "context_length": params["rerank_max_length"],
+        "device": params["device"],
+        "fp16": params["fp16"],
+        "parameters": {
+            "model": settings.rerank_model,
+            "context_length": params["rerank_max_length"],
+            "device": params["device"],
+            "fp16": params["fp16"],
+            "rerank_mode": params["rerank_mode"],
+            "rerank_batch": params["rerank_batch"],
+        },
+    }
+    cards.append(reranker)
+    return cards
+
+
+# ---------- телеметрия ----------
+# Предел для извлечения кода отказа: тела ошибок маленькие, больше не читаем.
+_ERROR_BODY_LIMIT = 8192
+
+
+class TelemetryMiddleware:
+    """Чистый ASGI-слой: пишет каждый ответ (маршрут, длительность, статус, код).
+
+    Статус и начало тела подсматриваем в ``send`` — ответ не буферизуется
+    целиком. Route-хелперы кладывают в ``request.state`` размер тела и число
+    текстов; состояние лежит в scope, поэтому видно отсюда. Служебные маршруты
+    отсеивает сам ``Telemetry.record``.
+    """
+
+    def __init__(self, app: Any, telemetry: Telemetry) -> None:
+        self.app = app
+        self.telemetry = telemetry
+
+    async def __call__(self, scope: dict, receive: Any, send: Any) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        started = time.monotonic()
+        status = 500
+        head = bytearray()
+
+        async def send_wrapper(message: dict) -> None:
+            nonlocal status
+            if message["type"] == "http.response.start":
+                status = message["status"]
+            elif message["type"] == "http.response.body" and len(head) < _ERROR_BODY_LIMIT:
+                head.extend(message.get("body", b"")[: _ERROR_BODY_LIMIT - len(head)])
+            await send(message)
+
+        try:
+            await self.app(scope, receive, send_wrapper)
+        finally:
+            state = scope.get("state", {})
+            code: str | None = None
+            if status >= 400:
+                code = error_code(_json_head(bytes(head)))
+            self.telemetry.record(
+                scope.get("path", "?"),
+                (time.monotonic() - started) * 1000,
+                status,
+                code=code,
+                texts=state.get("texts", 0) or 0,
+                body_bytes=state.get("body_size", 0) or 0,
+            )
+
+
+def _json_head(raw: bytes) -> Any:
+    """Начало тела ответа как JSON; не распарсалось — кода нет."""
+    if not raw:
+        return None
+    try:
+        return json.loads(raw.decode("utf-8"))
+    except (ValueError, UnicodeDecodeError):
+        return None
+
+
+# ---------- маршруты ----------
+def register_routes(app: FastAPI, settings: Settings) -> None:
+    """Все HTTP-роуты протокола на приложении (NiceGUI-апп — тоже FastAPI)."""
+
+    def engine_of(request: Request) -> EmbeddingsEngine:
+        return request.app.state.engine
+
+    def gate_of(request: Request) -> Callable[..., Awaitable[Any]]:
+        gate = getattr(request.app.state, "gpu_gate", None)
+        if gate is None:
+            gate = _gpu_gate_factory(settings)
+            request.app.state.gpu_gate = gate
+        return gate
+
+    def note_texts(request: Request, count: int) -> None:
+        request.state.texts = count
+
+    def refusal_or_none(obj: Any) -> Response | None:
+        if isinstance(obj, dict) and "code" in obj and "error" in obj:
+            return json_response(400, obj)
+        return None
+
+    async def compute(request: Request, work: Callable[[], Any]) -> Any:
+        """Расчёт под замком, но не раньше конца прогрева."""
+        engine = engine_of(request)
+        if engine_busy(engine):
+            body, headers = busy_payload(WARMING_UP_CODE)
+            raise BusyRefusal(body, headers["Retry-After"])
+        return await gate_of(request)(work)
+
+    @app.get("/")
+    async def root() -> Response:
+        return RedirectResponse(url="/dashboard", status_code=307)
+
+    @app.get("/health")
+    async def health() -> Response:
+        return json_response(200, {"ok": True})
+
+    @app.get("/stats")
+    async def stats(request: Request) -> Response:
+        return json_response(200, engine_of(request).snapshot())
+
+    @app.get("/metrics")
+    async def metrics(request: Request) -> Response:
+        query = request.query_params
+        try:
+            seconds = int(query.get("window", "300"))
+        except ValueError:
+            seconds = 300
+        try:
+            buckets = int(query.get("buckets", "30"))
+        except ValueError:
+            buckets = 30
+        return json_response(
+            200,
+            {
+                "stats": engine_of(request).snapshot(),
+                "telemetry": request.app.state.telemetry.snapshot(
+                    window_seconds=seconds, buckets=buckets
+                ),
+            },
+        )
+
+    @app.get("/v1/models")
+    async def models(request: Request) -> Response:
+        return json_response(200, openai_models_payload(model_cards(engine_of(request))))
+
+    async def encode_route(request: Request, *, hybrid: bool) -> Response:
+        try:
+            obj = await plain_body(request)
+        except TooMuchBody:
+            return json_response(
+                400, too_much(f"тело запроса больше предела {MAX_PLAIN_BODY} байт")
+            )
+        except Refusal as refusal:
+            return json_response(400, refusal.payload)
+        refusal = refusal_or_none(obj)
+        if refusal is not None:
+            return refusal
+        try:
+            texts, batch_size, _bulk = parse_encode(obj)
+        except BadRequest:
+            return json_response(400, {"error": "плохой JSON-запрос"})
+        note_texts(request, len(texts))
+        too = too_many(len(texts))
+        if too is not None:
+            return json_response(400, too)
+        engine = engine_of(request)
+
+        def work() -> Any:
+            # Метка занятия ставится внутри замка: очередь ожидающих не должна
+            # выглядеть в /stats так, будто считает.
+            with engine.holder(ENCODE_HOLDER):
+                if hybrid:
+                    vectors = engine.encode_hybrid(
+                        texts, batch_size=batch_size, headers=request.headers
+                    )
+                    return {"vectors": [asdict(vector) for vector in vectors]}
+                return {
+                    "vectors": engine.encode(
+                        texts, batch_size=batch_size, headers=request.headers
+                    )
+                }
+
+        try:
+            payload = await compute(request, work)
+        except BusyRefusal as busy:
+            return json_response(
+                503, busy.payload, {"Retry-After": busy.retry_after}
+            )
+        except CpuComputeForbidden as error:
+            return json_response(
+                503, {"error": str(error), "code": GPU_REQUIRED_CODE}
+            )
+        except FailedError as error:
+            return json_response(500, {"error": str(error), "code": error.code})
+        return json_response(200, payload)
+
+    @app.post("/encode")
+    async def encode(request: Request) -> Response:
+        return await encode_route(request, hybrid=False)
+
+    @app.post("/encode_hybrid")
+    async def encode_hybrid(request: Request) -> Response:
+        return await encode_route(request, hybrid=True)
+
+    @app.post("/rerank")
+    async def rerank(request: Request) -> Response:
+        try:
+            obj = await rerank_body(request)
+        except TooMuchBody:
+            return json_response(
+                400, too_much(f"тело запроса больше предела {MAX_PLAIN_BODY} байт")
+            )
+        except Refusal as refusal:
+            return json_response(400, refusal.payload)
+        refusal = refusal_or_none(obj)
+        if refusal is not None:
+            return refusal
+        if isinstance(obj, dict) and set(obj) == {"error"}:
+            return json_response(400, obj)
+        try:
+            groups, batched = parse_rerank(obj)
+        except BadRequest:
+            return json_response(400, {"error": "плохой JSON-запрос"})
+        note_texts(
+            request, sum(len(group.candidates) for group in groups)
+        )
+        too = too_many(sum(len(group.candidates) for group in groups))
+        if too is not None:
+            return json_response(400, too)
+        engine = engine_of(request)
+        try:
+            reranker = await asyncio.to_thread(
+                engine.prepare_reranker, request.headers
+            )
+        except CpuComputeForbidden as error:
+            return json_response(503, {"error": str(error), "code": GPU_REQUIRED_CODE})
+        if reranker is None:
+            # Переоценка недоступна (off/отказ/CPU) — это не ошибка запроса:
+            # клиент получает available=false, как и раньше.
+            empty: Any = [] if batched else None
+            return json_response(200, {"scores": empty, "available": False})
+
+        def work() -> list[dict[str, float]]:
+            with engine.holder(RERANK_HOLDER):
+                return engine.rerank_compute(reranker, groups)
+
+        try:
+            scores = await compute(request, work)
+        except BusyRefusal as busy:
+            return json_response(
+                503, busy.payload, {"Retry-After": busy.retry_after}
+            )
+        except CpuComputeForbidden as error:
+            engine.mark_reranker_failed()
+            return json_response(
+                503, {"error": str(error), "code": GPU_REQUIRED_CODE}
+            )
+        except FailedError as error:
+            engine.mark_reranker_failed()
+            return json_response(500, {"error": str(error), "code": error.code})
+        if batched:
+            return json_response(200, {"scores": scores, "available": True})
+        return json_response(
+            200,
+            {"scores": scores[0] if scores else None, "available": True},
+        )
+
+    @app.post("/v1/embeddings")
+    async def openai_embeddings(request: Request) -> Response:
+        try:
+            obj = await plain_body(request)
+        except TooMuchBody:
+            return json_response(
+                400,
+                openai_error_payload(
+                    f"тело запроса больше предела {MAX_PLAIN_BODY} байт"
+                ),
+            )
+        except Refusal as refusal:
+            return json_response(
+                400, openai_error_payload(str(refusal.payload.get("error", "")))
+            )
+        if isinstance(obj, dict) and "error" in obj:
+            return json_response(400, openai_error_payload(str(obj["error"])))
+        try:
+            texts, encoding = parse_openai_embeddings(obj)
+        except BadRequest as error:
+            return json_response(400, openai_error_payload(str(error)))
+        note_texts(request, len(texts))
+        too = too_many(len(texts))
+        if too is not None:
+            return json_response(
+                400,
+                openai_error_payload(
+                    str(too["error"]), code=too["code"], param="input"
+                ),
+            )
+        engine = engine_of(request)
+
+        def work() -> list[list[float]]:
+            with engine.holder(ENCODE_HOLDER):
+                return engine.encode(texts, batch_size=64, headers=request.headers)
+
+        try:
+            vectors = await compute(request, work)
+        except BusyRefusal as busy:
+            payload = openai_error_payload(
+                str(busy.payload.get("error", "")),
+                code=str(busy.payload.get("code", WARMING_UP_CODE)),
+                error_type="server_error",
+            )
+            return json_response(503, payload, headers={"Retry-After": busy.retry_after})
+        except CpuComputeForbidden as error:
+            return json_response(
+                503,
+                openai_error_payload(
+                    str(error),
+                    code=GPU_REQUIRED_CODE,
+                    error_type="server_error",
+                ),
+            )
+        except FailedError as error:
+            return json_response(
+                500,
+                openai_error_payload(
+                    str(error), code=error.code, error_type="server_error"
+                ),
+            )
+
+        if encoding == "base64":
+            embeddings: list[Any] = [
+                base64.b64encode(struct.pack(f"<{len(vector)}f", *vector)).decode("ascii")
+                for vector in vectors
+            ]
+        else:
+            embeddings = vectors
+        tokens = engine.count_tokens(texts)
+        return json_response(
+            200,
+            {
+                "object": "list",
+                "data": [
+                    {"object": "embedding", "index": index, "embedding": value}
+                    for index, value in enumerate(embeddings)
+                ],
+                "model": engine.settings.model,
+                "usage": {"prompt_tokens": tokens, "total_tokens": tokens},
+            },
+        )

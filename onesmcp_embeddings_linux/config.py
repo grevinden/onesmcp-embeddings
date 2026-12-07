@@ -58,6 +58,17 @@ class Settings:
     # Скачивать веса в кэш Hugging Face при первом старте.
     auto_download: bool = _env_bool("ONESMCP_EMBEDDINGS_AUTO_DOWNLOAD", True)
 
+    # Замок GPU (cashews): очередь расчёта без отсечения по времени.
+    # TTL — срок жизни самого замка, он обязан переживать самый длинный батч,
+    # иначе замок освободится посреди расчёта и впустит соседа.
+    gpu_lock_ttl: float = _env_float("ONESMCP_EMBEDDINGS_GPU_LOCK_TTL", 1800.0)
+    # Как часто ожидающий проверяет, освободился ли замок.
+    gpu_lock_check_interval: float = _env_float(
+        "ONESMCP_EMBEDDINGS_GPU_LOCK_CHECK_INTERVAL", 0.02
+    )
+    # Греть модель фоном при старте службы (выключают только тесты).
+    warmup: bool = _env_bool("ONESMCP_EMBEDDINGS_WARMUP", True)
+
     # Пауза между повторными прогревами после сбоя, секунды (0 — не повторять).
     warmup_retry_seconds: float = _env_float(
         "ONESMCP_EMBEDDINGS_WARMUP_RETRY_SECONDS", 30.0

@@ -412,8 +412,8 @@ def main() -> int:
             for reply in replies
         ]
         check(
-            "занятость даёт 503 с Retry-After",
-            saw_busy and any(status == 503 for status, _, _ in busy),
+            "занятость ждёт в очереди и отвечает 200",
+            saw_busy and bool(replies) and all(status == 200 for status, _, _ in busy),
             f"busy_with={saw_busy} ответы={busy}",
         )
 
@@ -424,7 +424,7 @@ def main() -> int:
             statuses = list(pool.map(short, range(16)))
         check(
             "16 параллельных коротких",
-            all(status in {200, 503} for status in statuses),
+            all(status == 200 for status in statuses),
             str(statuses),
         )
 
