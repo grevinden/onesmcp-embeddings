@@ -48,7 +48,7 @@ uv, установленный как snap (`/snap/bin/uv`, `/snap/bin/uvx`).
 Разовый запуск:
 
 ```bash
-uvx --from git+https://github.com/grevinden/onesmcp-embeddings@v0.1.12 \
+uvx --from git+https://github.com/grevinden/onesmcp-embeddings@v0.1.13 \
     onesmcp-embeddings-linux
 ```
 
@@ -56,7 +56,7 @@ uvx --from git+https://github.com/grevinden/onesmcp-embeddings@v0.1.12 \
 видит процесс как часть юнита, и логи попадают в `journalctl --user -u`:
 
 ```bash
-uv tool install --from git+https://github.com/grevinden/onesmcp-embeddings@v0.1.12 \
+uv tool install --from git+https://github.com/grevinden/onesmcp-embeddings@v0.1.13 \
     onesmcp-embeddings-linux
 ```
 
@@ -70,7 +70,7 @@ uv tool install --from git+https://github.com/grevinden/onesmcp-embeddings@v0.1.
 Если хочется скачать заранее и видеть прогресс в терминале:
 
 ```bash
-uvx --from git+https://github.com/grevinden/onesmcp-embeddings@v0.1.12 \
+uvx --from git+https://github.com/grevinden/onesmcp-embeddings@v0.1.13 \
     onesmcp-embeddings-download-models
 ```
 
@@ -223,7 +223,7 @@ curl -s -X POST http://127.0.0.1:60174/v1/embeddings \
 Готовый пример лежит в `onesmcp-embeddings.service`. Установка:
 
 ```bash
-uv tool install --from git+https://github.com/grevinden/onesmcp-embeddings@v0.1.12 \
+uv tool install --from git+https://github.com/grevinden/onesmcp-embeddings@v0.1.13 \
     onesmcp-embeddings-linux
 mkdir -p ~/.config/systemd/user
 cp onesmcp-embeddings.service ~/.config/systemd/user/
@@ -288,6 +288,12 @@ systemctl --user restart onesmcp-embeddings.service
 того же коммита, что и образ (контекст сборки), поэтому содержимое
 воспроизводимо и не зависит от состояния ветки `main` на момент сборки.
 
+Зависимости собраны в отдельный послойный кэш: тяжёлый слой (torch,
+FlagEmbedding) пересобирается только при правке `pyproject.toml` или `uv.lock`,
+поэтому правка кода пересобирает только лёгкий слой с пакетом — без повторного
+скачивания гигабайтов. `uv` берётся из официального образа `ghcr.io/astral-sh/uv`,
+а не скриптом с astral.sh.
+
 При каждом push в `main` и при push тега `v*` workflow
 `.github/workflows/docker-publish.yml` публикует готовый образ в GitHub Container Registry:
 `ghcr.io/grevinden/onesmcp-embeddings:<version>`, `v<version>`, `latest` и
@@ -309,7 +315,7 @@ docker build -t onesmcp-embeddings:local .
 ```bash
 docker run --rm --gpus all -p 127.0.0.1:80:80 \
   -v "$HOME/.cache/huggingface:/root/.cache/huggingface" \
-  ghcr.io/grevinden/onesmcp-embeddings:0.1.12
+  ghcr.io/grevinden/onesmcp-embeddings:0.1.13
 ```
 
 Внутренний порт можно изменить переменной `ONESMCP_EMBEDDINGS_PORT`. В образе
@@ -383,7 +389,7 @@ uv run python -m onesmcp_embeddings_linux
 Результаты последнего прогона — в [`docs/LOAD_TEST.md`](docs/LOAD_TEST.md);
 эталоны лежат в `tests/fixtures/`.
 
-Версии фиксируются тегами `vX.Y.Z`. Текущая версия — `0.1.12`. Она хранится
+Версии фиксируются тегами `vX.Y.Z`. Текущая версия — `0.1.13`. Она хранится
 только в `onesmcp_embeddings_linux/__init__.py`, а `pyproject.toml` читает её
 оттуда через `[tool.hatch.version]`.
 
