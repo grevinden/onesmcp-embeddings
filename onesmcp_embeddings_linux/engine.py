@@ -13,7 +13,7 @@ import threading
 import time
 from contextlib import contextmanager
 from dataclasses import dataclass
-from typing import Any, Generator
+from typing import Any, Callable, Generator
 
 from .config import Settings
 from .model_files import snapshot_kwargs
@@ -156,6 +156,18 @@ class EmbeddingsEngine:
         self._download_lock = threading.Lock()
         self._init_lock = threading.Lock()
         self._started = time.time()
+        # Панель подписывается здесь: изменилось состояние — сразу событие,
+        # без опроса по таймеру. Колбэк может прийти из потока прогрева.
+        self.on_change: Callable[[], None] | None = None
+
+    def _changed(self) -> None:
+        callback = self.on_change
+        if callback is None:
+            return
+        try:
+            callback()
+        except Exception:  # noqa: BLE001 — панель не должна ронять расчёт
+            log.debug("подписчик состояния упал", exc_info=True)
 
     # ---------- состояние ----------
     def model_parameters(self) -> dict[str, Any]:
@@ -320,10 +332,12 @@ class EmbeddingsEngine:
 
     def begin_warmup(self) -> None:
         self._warming = True
+        self._changed()
 
     def end_warmup(self) -> None:
         self._warming = False
         self._warmup_retry_at = None
+        self._changed()
 
     @property
     def reranker_failed(self) -> bool:
@@ -333,10 +347,12 @@ class EmbeddingsEngine:
     def mark_reranker_failed(self) -> None:
         """Реранкер упал на настоящем запросе — больше его не поднимаем."""
         self._reranker_failed = True
+        self._changed()
 
     def schedule_retry(self, delay: float) -> None:
         """Когда служба ждёт следующую попытку прогрева (видно в ``/stats``)."""
         self._warmup_retry_at = time.time() + delay
+        self._changed()
 
     # ---------- расчёт ----------
     @contextmanager
@@ -348,10 +364,12 @@ class EmbeddingsEngine:
         """
         previous = self._holder
         self._holder = code
+        self._changed()
         try:
             yield
         finally:
             self._holder = previous
+            self._changed()
 
     @contextmanager
     def _translated(self, *, marks_model: bool = True) -> Generator[None, None, None]:
@@ -626,6 +644,7 @@ class EmbeddingsEngine:
                         )
                 except Exception:
                     log.exception("прогрев реранкера не удался")
+        self._changed()
         return self._model_used
 
     def warmup_pause(self, attempt: int, *, pause: float, max_pause: float) -> float:

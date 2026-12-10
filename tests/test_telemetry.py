@@ -20,6 +20,8 @@ def test_telemetry_counts_requests_errors_and_routes():
     telemetry.record("/encode", 30.0, 200)
     telemetry.record("/rerank", 100.0, 503)
     telemetry.record("/metrics", 1.0, 200)  # служебные запросы не учитываем
+    telemetry.record("/_nicegui/4.1.0/components/abc.js", 1.0, 200)
+    assert telemetry.begin("/_nicegui/4.1.0/components/abc.js") is None
 
     snapshot = telemetry.snapshot(window_seconds=300, buckets=5)
 
@@ -30,6 +32,7 @@ def test_telemetry_counts_requests_errors_and_routes():
     assert snapshot["by_route"] == {"/encode": 2, "/rerank": 1}
     assert len(snapshot["history"]) == 5
     assert sum(point["requests"] for point in snapshot["history"]) == 3
+    assert sum(point["errors"] for point in snapshot["history"]) == 1
 
 
 def test_telemetry_window_and_buckets_are_clamped():
@@ -204,6 +207,8 @@ def test_telemetry_categorizes_failures_by_code_group_and_route():
         "error_percent": 50.0,
         "avg_ms": 4.5,
         "p95_ms": 5.0,
+        "clients": 1,
+        "clients_text": "— ×2",
     }
     assert snapshot["routes"]["/rerank"]["error_percent"] == 100.0
     by_path = {(entry["route"], entry["status"]): entry for entry in snapshot["recent_errors"]}
@@ -235,3 +240,74 @@ def test_metrics_reports_failure_code_and_request_size(running_server):
     assert failure["status"] == 400
     assert failure["texts"] == 3000
     assert failure["body_bytes"] == len(payload)
+
+
+def test_telemetry_groups_by_client_and_tracks_active_requests():
+    telemetry = Telemetry()
+    telemetry.record(
+        "/encode", 10.0, 200,
+        client_ip="10.0.0.1", client_peer="10.0.0.1", user_agent="one-s-mcp/1.0",
+    )
+    telemetry.record(
+        "/encode", 30.0, 200,
+        client_ip="10.0.0.2", client_peer="10.0.0.2", user_agent="curl/8.5",
+    )
+    token = telemetry.begin(
+        "/rerank", client_ip="10.0.0.1", client_peer="10.0.0.1",
+        user_agent="one-s-mcp/1.0",
+    )
+
+    snapshot = telemetry.snapshot()
+
+    # Активный клиент — первым: панель отвечает на вопрос «кто считает сейчас».
+    assert [row["client"] for row in snapshot["clients"]] == [
+        "10.0.0.1 · one-s-mcp/1.0",
+        "10.0.0.2 · curl/8.5",
+    ]
+    first = snapshot["clients"][0]
+    assert first["active"] == 1
+    assert first["requests"] == 1
+    assert first["routes"] == {"/encode": 1}
+    assert first["routes_text"] == "encode ×1"
+    assert snapshot["clients"][1]["active"] == 0
+    assert snapshot["clients_total"] == 2
+    assert snapshot["active"][0]["route"] == "/rerank"
+    assert snapshot["active"][0]["ip"] == "10.0.0.1"
+    assert snapshot["recent_errors"] == []
+
+    telemetry.end(token)
+    assert telemetry.snapshot()["active"] == []
+
+
+def test_clients_total_counts_clients_beyond_table_cap():
+    telemetry = Telemetry()
+    for octet in range(25):
+        telemetry.record(
+            "/encode", 1.0, 200,
+            client_ip=f"10.0.0.{octet}", user_agent="curl/8.5",
+        )
+
+    snapshot = telemetry.snapshot()
+
+    assert snapshot["clients_total"] == 25
+    assert len(snapshot["clients"]) == 20
+
+
+def test_client_identity_prefers_forwarded_headers_for_display():
+    from onesmcp_embeddings_linux.api import client_identity
+
+    scope = {
+        "client": ("192.168.1.9", 51234),
+        "headers": [
+            (b"x-forwarded-for", b"10.1.2.3, 192.168.1.9"),
+            (b"user-agent", b"one-s-mcp/1.2.5"),
+        ],
+    }
+    assert client_identity(scope) == ("10.1.2.3", "192.168.1.9", "one-s-mcp/1.2.5")
+
+    # Без доверенных заголовков IP — адрес TCP-соединения.
+    assert client_identity({"client": ("127.0.0.1", 1), "headers": []}) == (
+        "127.0.0.1",
+        "127.0.0.1",
+        "",
+    )

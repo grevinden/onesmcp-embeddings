@@ -18,6 +18,7 @@ from nicegui import app, ui
 from . import panel  # noqa: F401  (регистрирует страницу /dashboard)
 from .api import TelemetryMiddleware, _gpu_gate_factory, register_routes
 from .config import Settings
+from .dashboard import DashboardHub
 from .engine import EmbeddingsEngine
 from .telemetry import Telemetry
 
@@ -76,6 +77,7 @@ def build_app(
     app.state.settings = conf
     app.state.engine = engine
     app.state.telemetry = Telemetry()
+    app.state.dashboard = DashboardHub(engine, app.state.telemetry)
     # Замок GPU один на службу: его берут и протокольные маршруты, и прогрев.
     app.state.gpu_gate = _gpu_gate_factory(conf)
     app.add_middleware(TelemetryMiddleware, telemetry=app.state.telemetry)
@@ -83,11 +85,14 @@ def build_app(
     register_routes(app, conf)
 
     async def _startup() -> None:
+        # Панель подписывается на события до прогрева: первый же кадр виден.
+        await app.state.dashboard.start()
         if not conf.warmup:
             return
         app.state.warmup_task = asyncio.create_task(_warm_up_loop(engine, conf))
 
     async def _shutdown() -> None:
+        await app.state.dashboard.stop()
         task = getattr(app.state, "warmup_task", None)
         if task is not None:
             task.cancel()

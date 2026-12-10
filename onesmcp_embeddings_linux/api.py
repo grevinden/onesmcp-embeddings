@@ -227,7 +227,8 @@ class TelemetryMiddleware:
     Статус и начало тела подсматриваем в ``send`` — ответ не буферизуется
     целиком. Route-хелперы кладывают в ``request.state`` размер тела и число
     текстов; состояние лежит в scope, поэтому видно отсюда. Служебные маршруты
-    отсеивает сам ``Telemetry.record``.
+    отсеивает сам ``Telemetry.record``. Клиент (IP и User-Agent) запоминается
+    и на время выполнения, чтобы панель показывала, кто считает прямо сейчас.
     """
 
     def __init__(self, app: Any, telemetry: Telemetry) -> None:
@@ -238,6 +239,14 @@ class TelemetryMiddleware:
         if scope["type"] != "http":
             await self.app(scope, receive, send)
             return
+        path = scope.get("path", "?")
+        client_ip, client_peer, user_agent = client_identity(scope)
+        token = self.telemetry.begin(
+            path,
+            client_ip=client_ip,
+            client_peer=client_peer,
+            user_agent=user_agent,
+        )
         started = time.monotonic()
         status = 500
         head = bytearray()
@@ -257,14 +266,42 @@ class TelemetryMiddleware:
             code: str | None = None
             if status >= 400:
                 code = error_code(_json_head(bytes(head)))
-            self.telemetry.record(
-                scope.get("path", "?"),
-                (time.monotonic() - started) * 1000,
-                status,
-                code=code,
-                texts=state.get("texts", 0) or 0,
-                body_bytes=state.get("body_size", 0) or 0,
-            )
+            try:
+                self.telemetry.record(
+                    path,
+                    (time.monotonic() - started) * 1000,
+                    status,
+                    code=code,
+                    texts=state.get("texts", 0) or 0,
+                    body_bytes=state.get("body_size", 0) or 0,
+                    client_ip=client_ip,
+                    client_peer=client_peer,
+                    user_agent=user_agent,
+                )
+            finally:
+                self.telemetry.end(token)
+
+
+def _header(scope: dict, name: str) -> str:
+    """Значение первого заголовка с именем ``name`` (без учёта регистра)."""
+    for key, value in scope.get("headers", ()):
+        if key.decode("latin-1").lower() == name:
+            return value.decode("latin-1")
+    return ""
+
+
+def client_identity(scope: dict) -> tuple[str, str, str]:
+    """Кто прислал запрос: (эффективный IP, peer сокета, User-Agent).
+
+    Эффективный адрес — первый ``X-Forwarded-For``, затем ``X-Real-IP``,
+    иначе адрес TCP-соединения. Гейтвей пробрасывает заголовки, поэтому за
+    ним видно не «192.168.1.x», а настоящего клиента. Значения только
+    отображаются и обрезаются телеметрией; доверять им как авторизации нельзя.
+    """
+    peer = (scope.get("client") or ("", 0))[0]
+    forwarded = _header(scope, "x-forwarded-for").split(",")[0].strip()
+    real = _header(scope, "x-real-ip").strip()
+    return forwarded or real or peer, peer, _header(scope, "user-agent")
 
 
 def _json_head(raw: bytes) -> Any:
