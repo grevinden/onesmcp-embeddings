@@ -174,7 +174,7 @@ class DashboardHub:
                 await asyncio.sleep(COALESCE_SECONDS)
             try:
                 self.refresh()
-            except Exception:  # noqa: BLE001 — панель не должна падать целиком
+            except Exception:  # панель не должна падать целиком
                 log.exception("обновление панели не удалось")
 
     # ---------- обновление состояния ----------
@@ -296,7 +296,9 @@ class DashboardHub:
         )
         state.active_rows = [
             {
-                "id": f"{item['started']}-{item['client']}-{item['route']}",
+                # Токен запроса из телеметрии: два одинаковых запроса одного
+                # клиента, начатые в одну секунду, остаются разными строками.
+                "id": str(item["id"]),
                 "started": _clock(item["started"]),
                 "client": _compact_client(item["ip"], item["user_agent"]),
                 "route": item["route"],
@@ -307,6 +309,7 @@ class DashboardHub:
 
         state.clients_rows = [
             {
+                "id": row["id"],
                 "client": _compact_client(row["ip"], row["user_agent"]),
                 "active": row["active"],
                 "requests": row["requests"],
@@ -348,6 +351,7 @@ class DashboardHub:
 
         state.recent_rows = [
             {
+                "id": item["id"],
                 "time": _clock(item["ts"]),
                 "client": _compact_client(item["ip"], item["user_agent"]),
                 "route": item["route"],

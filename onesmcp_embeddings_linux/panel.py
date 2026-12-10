@@ -607,7 +607,7 @@ def dashboard_page() -> None:
             clients = ui.table(
                 columns=CLIENT_COLUMNS,
                 rows=[],
-                row_key="client",
+                row_key="id",
             ).classes("w-full min-w-0").props("dense flat dark")
             hub.register(clients, "clients_rows")
             ui.label().bind_text_from(state, "clients_note").classes(
@@ -630,7 +630,7 @@ def dashboard_page() -> None:
             recent = ui.table(
                 columns=ERROR_COLUMNS,
                 rows=[],
-                row_key="time",
+                row_key="id",
             ).classes("w-full min-w-0").props("dense flat dark")
             hub.register(recent, "recent_rows")
 

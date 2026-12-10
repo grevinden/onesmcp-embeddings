@@ -101,6 +101,9 @@ class Record:
     client_ip: str = ""
     client_peer: str = ""
     user_agent: str = ""
+    # Порядковый номер записи: у строки таблицы отказов обязан быть свой ключ,
+    # иначе два отказа в одну секунду сливаются в один.
+    seq: int = 0
 
 
 @dataclass(frozen=True)
@@ -117,6 +120,7 @@ class Telemetry:
         self._records: deque[Record] = deque(maxlen=max_records)
         self._active: dict[int, _Active] = {}
         self._next_token = 0
+        self._next_seq = 0
         self._lock = threading.Lock()
         # Дашборд подписывается здесь: событие важнее опроса по таймеру.
         self.on_record: Callable[[], None] | None = None
@@ -160,7 +164,7 @@ class Telemetry:
             return
         try:
             callback()
-        except Exception:  # noqa: BLE001 — панель не должна ронять запросы
+        except Exception:  # панель не должна ронять запросы
             log.debug("подписчик телеметрии упал", exc_info=True)
 
     def record(
@@ -179,8 +183,10 @@ class Telemetry:
         if is_excluded(route):
             return
         with self._lock:
+            self._next_seq += 1
             self._records.append(
                 Record(
+                    seq=self._next_seq,
                     ts=time.time(),
                     route=route,
                     duration_ms=duration_ms,
@@ -294,6 +300,9 @@ class Telemetry:
                 routes_text += " …"
             client_rows.append(
                 {
+                    # Ключ группировки: компактная подпись клиента сводит разные
+                    # User-Agent к одному имени, а строки таблицы различать надо.
+                    "id": f"{ip}|{user_agent}",
                     "client": client_label(ip, user_agent),
                     "ip": ip,
                     "peer": entry["peer"] if entry["peer"] != ip else "",
@@ -342,6 +351,7 @@ class Telemetry:
 
         recent_errors = [
             {
+                "id": str(record.seq),
                 "ts": round(record.ts, 3),
                 "route": record.route,
                 "status": record.status,

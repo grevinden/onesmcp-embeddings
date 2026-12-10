@@ -293,6 +293,60 @@ def test_clients_total_counts_clients_beyond_table_cap():
     assert len(snapshot["clients"]) == 20
 
 
+def test_panel_row_keys_stay_unique_for_identical_requests():
+    """Ключ строки таблиц обязано быть уникальным — иначе Quasar их сливает.
+
+    Панель подписывает строки по клиенту и маршруту, поэтому проверка на
+    совпадающих запросах: двух активных запросах одного клиента, двух отказах
+    в одну секунду и двух User-Agent, которые подпись сводит к одному имени.
+    """
+    from onesmcp_embeddings_linux.dashboard import DashboardHub
+
+    class StubEngine:
+        on_change = None
+
+        def snapshot(self):
+            return {
+                "version": "0.1.12",
+                "model_loaded": True,
+                "warming": False,
+                "device": "cuda",
+                "model_name": "BAAI/bge-m3",
+                "uptime_seconds": 5,
+                "busy_with": None,
+                "model_error": None,
+                "warmup_attempts": 1,
+                "reranker_loaded": True,
+                "reranker_failed": False,
+            }
+
+    telemetry = Telemetry()
+    for _ in range(2):
+        telemetry.begin("/encode", client_ip="10.0.0.5", user_agent="curl/8.5")
+    for _ in range(2):
+        telemetry.record(
+            "/encode", 12.0, 503, code="engine_failed",
+            client_ip="10.0.0.5", user_agent="curl/8.5",
+        )
+    # Разные версии того же браузера: короткая подпись у них общая.
+    for agent in ("Mozilla/5.0 Chrome/120", "Mozilla/5.0 Chrome/121"):
+        telemetry.record(
+            "/encode", 5.0, 200, client_ip="10.0.0.5", user_agent=agent
+        )
+
+    hub = DashboardHub(StubEngine(), telemetry)
+    hub.refresh()
+
+    for rows in (hub.state.active_rows, hub.state.clients_rows, hub.state.recent_rows):
+        keys = [row["id"] for row in rows]
+        assert rows and len(set(keys)) == len(keys)
+    assert len(hub.state.active_rows) == 2
+    assert len(hub.state.recent_rows) == 2
+    # Компактная подпись клиентов одинаковая, ключи — разные.
+    clients = hub.state.clients_rows
+    assert len({row["client"] for row in clients}) < len(clients)
+
+
 def test_client_identity_prefers_forwarded_headers_for_display():
     from onesmcp_embeddings_linux.api import client_identity
 
