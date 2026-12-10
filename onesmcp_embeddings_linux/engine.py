@@ -66,6 +66,31 @@ class HybridVector:
             )
 
 
+@dataclass(frozen=True)
+class MultiVector:
+    """Все три представления bge-m3 для одного текста.
+
+    ``dense`` — смысл, ``sparse_*`` — лексические веса BM25, ``colbert`` —
+    вектор на каждый токен для late interaction: близость пары считается как
+    сумма по токенам запроса максимумов скалярных произведений с токенами
+    документа. Токен-векторы приходят от модели уже единичной длины (проверено
+    живым вызовом), служба их не пересчитывает; усечение — на клиенте,
+    которому видны его собственные бюджеты хранения.
+    """
+
+    dense: list[float]
+    sparse_indices: list[int]
+    sparse_values: list[float]
+    colbert: list[list[float]]
+
+    def __post_init__(self) -> None:
+        if len(self.sparse_indices) != len(self.sparse_values):
+            raise ValueError(
+                "sparse_indices и sparse_values разной длины: "
+                f"{len(self.sparse_indices)} != {len(self.sparse_values)}"
+            )
+
+
 def _resolve_device(requested: str) -> str:
     try:
         import torch
@@ -211,6 +236,7 @@ class EmbeddingsEngine:
             "warmup_attempts": self._warmup_attempts,
             "warmup_retry_at": self._warmup_retry_at,
             "model_parameters": self.model_parameters(),
+            "capabilities": ["dense", "sparse", "colbert"],
             "embeddings_busy": None,
             "gpu_memory": self._gpu_memory(),
             "download": self.download_status(),
@@ -493,6 +519,59 @@ class EmbeddingsEngine:
                 sparse_values=[float(value) for value in weights.values()],
             )
             for dense, weights in zip(result["dense_vecs"], result["lexical_weights"])
+        ]
+        self._model_used = True
+        self._model_error = None
+        return vectors
+
+    def encode_colbert(
+        self,
+        texts: list[str],
+        *,
+        batch_size: int,
+        max_length: int,
+        headers: Any,
+    ) -> list[MultiVector]:
+        """Dense + sparse + ColBERT одним проходом модели.
+
+        Все три представления считаются одним forward pass: клиенту, которому
+        нужен мультивектор, почти всегда нужны и dense со sparse для гибридного
+        отбора. Захват замка GPU — на совести вызывающего гейта.
+        """
+        # Пустой батч не должен доходить до FlagEmbedding (см. encode).
+        if not texts:
+            return []
+        with self._translated():
+            embedder = self._ensure_embedder(headers)
+            result = embedder.encode(
+                texts,
+                batch_size=batch_size,
+                max_length=max_length,
+                return_dense=True,
+                return_sparse=True,
+                return_colbert_vecs=True,
+            )
+        dense_part = result["dense_vecs"]
+        lexical_part = result["lexical_weights"]
+        colbert_part = result["colbert_vecs"]
+        if not (len(dense_part) == len(lexical_part) == len(colbert_part) == len(texts)):
+            raise FailedError(
+                "FlagEmbedding вернул неполный набор представлений: "
+                f"{len(dense_part)} dense, {len(lexical_part)} sparse, "
+                f"{len(colbert_part)} colbert на {len(texts)} текстов"
+            )
+        vectors = [
+            MultiVector(
+                dense=[float(value) for value in dense],
+                sparse_indices=[int(key) for key in weights],
+                sparse_values=[float(value) for value in weights.values()],
+                colbert=[
+                    [float(value) for value in token] for token in colbert
+                ],
+            )
+            for dense, weights, colbert in zip(
+                dense_part, lexical_part, colbert_part
+            )
         ]
         self._model_used = True
         self._model_error = None

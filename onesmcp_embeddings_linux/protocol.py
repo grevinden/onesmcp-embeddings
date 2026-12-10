@@ -12,6 +12,14 @@ from dataclasses import dataclass
 from typing import Any
 
 MAX_TEXTS = 2048
+# Мультивектор ColBERT — это вектор на каждый токен, поэтому ответ растёт
+# линейно от длины текста: 512 текстов уже дают сотни мегабайт JSON. Предел
+# ниже общего: клиент режет работу порциями, как и с MAX_TEXTS.
+MAX_COLBERT_TEXTS = 512
+# Длина входа для мультивектора по умолчанию. BGE-M3 умеет 8192 токена, но
+# ColBERT-представление на пассажах длиннее 512 раздувает и ответ, и хранение;
+# клиент может попросить больше явным max_length.
+COLBERT_DEFAULT_MAX_LENGTH = 512
 # Потолок тела запроса — 8 МиБ. Длина отдельного текста не ограничивается:
 # токенизатор всё равно обрежет её до MCP_EMBEDDINGS_MAX_TOKENS.
 MAX_PLAIN_BODY = 8 * 1024 * 1024
@@ -88,6 +96,15 @@ def too_many(count: int) -> dict[str, Any] | None:
     )
 
 
+def too_many_colbert(count: int) -> dict[str, Any] | None:
+    if count <= MAX_COLBERT_TEXTS:
+        return None
+    return too_much(
+        f"в одном запросе {count} {plural_text(count)}, предел для мультивектора — "
+        f"{MAX_COLBERT_TEXTS}: нарежьте работу порциями"
+    )
+
+
 def decode_json(raw: bytes) -> Any:
     """Разбор JSON-тела: плохой JSON — отдельное исключение маршрута."""
     try:
@@ -109,6 +126,26 @@ def parse_encode(obj: Any) -> tuple[list[str], int, bool]:
     if not isinstance(bulk, bool):
         raise BadRequest("плохой JSON-запрос")
     return texts, batch_size, bulk
+
+
+def parse_colbert(obj: Any, *, max_tokens: int) -> tuple[list[str], int, int]:
+    """Тело ``/encode_colbert``: тексты, батч и длина входа мультивектора.
+
+    ``max_length`` ограничен контекстом модели: просить больше, чем служба
+    умеет, — ошибка запроса, а не молчаливое урезание. По умолчанию — 512,
+    чтобы ответ и хранение оставались предсказуемыми.
+    """
+    texts, batch_size, _bulk = parse_encode(obj)
+    default = min(COLBERT_DEFAULT_MAX_LENGTH, max_tokens)
+    max_length = obj.get("max_length", default)
+    if (
+        not isinstance(max_length, int)
+        or isinstance(max_length, bool)
+        or max_length <= 0
+        or max_length > max_tokens
+    ):
+        raise BadRequest("плохой JSON-запрос")
+    return texts, batch_size, max_length
 
 
 def parse_rerank(obj: Any) -> tuple[list[RerankGroup], bool]:

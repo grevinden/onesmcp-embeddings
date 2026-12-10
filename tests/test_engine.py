@@ -79,7 +79,59 @@ def test_empty_encode_returns_empty_without_touching_model(monkeypatch):
 
     assert engine.encode([], batch_size=64, headers={}) == []
     assert engine.encode_hybrid([], batch_size=64, headers={}) == []
+    assert engine.encode_colbert([], batch_size=64, max_length=512, headers={}) == []
     assert called == []
+
+
+def test_encode_colbert_returns_dense_sparse_and_token_vectors(monkeypatch):
+    engine = EmbeddingsEngine(Settings())
+    calls: dict[str, Any] = {}
+
+    class _Fake:
+        def encode(self, texts, **kwargs):
+            calls["texts"] = texts
+            calls["kwargs"] = kwargs
+            return {
+                "dense_vecs": [[0.5, 0.25] for _ in texts],
+                "lexical_weights": [{7: 0.5, 9: 1.0} for _ in texts],
+                "colbert_vecs": [[[1.0, 0.0], [0.0, 1.0]] for _ in texts],
+            }
+
+    monkeypatch.setattr(engine, "_ensure_embedder", lambda headers: _Fake())
+
+    vectors = engine.encode_colbert(
+        ["урок"], batch_size=8, max_length=256, headers={}
+    )
+
+    assert calls["texts"] == ["урок"]
+    assert calls["kwargs"]["max_length"] == 256
+    assert calls["kwargs"]["return_dense"] is True
+    assert calls["kwargs"]["return_sparse"] is True
+    assert calls["kwargs"]["return_colbert_vecs"] is True
+    assert vectors[0].dense == [0.5, 0.25]
+    assert vectors[0].sparse_indices == [7, 9]
+    assert vectors[0].sparse_values == [0.5, 1.0]
+    assert vectors[0].colbert == [[1.0, 0.0], [0.0, 1.0]]
+    assert engine.model_ready is True
+
+
+def test_encode_colbert_rejects_incomplete_result(monkeypatch):
+    engine = EmbeddingsEngine(Settings())
+
+    class _Short:
+        def encode(self, texts, **kwargs):
+            return {
+                "dense_vecs": [[0.1] for _ in texts],
+                "lexical_weights": [{} for _ in texts],
+                "colbert_vecs": [[[0.1]] for _ in texts[:-1]],
+            }
+
+    monkeypatch.setattr(engine, "_ensure_embedder", lambda headers: _Short())
+
+    with pytest.raises(FailedError):
+        engine.encode_colbert(
+            ["первый", "второй"], batch_size=8, max_length=512, headers={}
+        )
 
 
 def test_reranker_failure_is_logged_and_disables_reranker(monkeypatch, caplog):

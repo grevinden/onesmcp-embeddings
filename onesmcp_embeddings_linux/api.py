@@ -35,10 +35,12 @@ from .protocol import (
     error_code,
     openai_error_payload,
     openai_models_payload,
+    parse_colbert,
     parse_encode,
     parse_openai_embeddings,
     parse_rerank,
     too_many,
+    too_many_colbert,
     too_much,
 )
 from .telemetry import Telemetry
@@ -183,6 +185,7 @@ def model_cards(engine: EmbeddingsEngine) -> list[dict[str, Any]]:
             "context_length": params["context_length"],
             "max_tokens": params["context_length"],
             "dimensions": params["embedding_dimensions"],
+            "capabilities": ["dense", "sparse", "colbert"],
             "device": params["device"],
             "fp16": params["fp16"],
             "parameters": {
@@ -193,6 +196,7 @@ def model_cards(engine: EmbeddingsEngine) -> list[dict[str, Any]]:
                 "embedding_dimensions": params["embedding_dimensions"],
                 "device": params["device"],
                 "fp16": params["fp16"],
+                "capabilities": ["dense", "sparse", "colbert"],
             },
         }
     ]
@@ -439,6 +443,65 @@ def register_routes(app: FastAPI, settings: Settings) -> None:
     @app.post("/encode_hybrid")
     async def encode_hybrid(request: Request) -> Response:
         return await encode_route(request, hybrid=True)
+
+    @app.post("/encode_colbert")
+    async def encode_colbert(request: Request) -> Response:
+        """Dense + sparse + ColBERT: все представления bge-m3 одним проходом.
+
+        Расширение протокола: у родной mcp_embeddings такого маршрута нет, поэтому
+        клиенты зовут его явно. Ответ тяжёлый — длина ``colbert`` растёт по
+        токенам, поэтому предел текстов ниже, а длина входа ограничена
+        ``max_length`` (по умолчанию 512).
+        """
+        try:
+            obj = await plain_body(request)
+        except TooMuchBody:
+            return json_response(
+                400, too_much(f"тело запроса больше предела {MAX_PLAIN_BODY} байт")
+            )
+        except Refusal as refusal:
+            return json_response(400, refusal.payload)
+        refusal = refusal_or_none(obj)
+        if refusal is not None:
+            return refusal
+        try:
+            texts, batch_size, max_length = parse_colbert(
+                obj, max_tokens=settings.max_tokens
+            )
+        except BadRequest:
+            return json_response(400, {"error": "плохой JSON-запрос"})
+        note_texts(request, len(texts))
+        too = too_many_colbert(len(texts))
+        if too is not None:
+            return json_response(400, too)
+        engine = engine_of(request)
+
+        def work() -> Any:
+            with engine.holder(ENCODE_HOLDER):
+                vectors = engine.encode_colbert(
+                    texts,
+                    batch_size=batch_size,
+                    max_length=max_length,
+                    headers=request.headers,
+                )
+                return {
+                    "vectors": [asdict(vector) for vector in vectors],
+                    "max_length": max_length,
+                }
+
+        try:
+            payload = await compute(request, work)
+        except BusyRefusal as busy:
+            return json_response(
+                503, busy.payload, {"Retry-After": busy.retry_after}
+            )
+        except CpuComputeForbidden as error:
+            return json_response(
+                503, {"error": str(error), "code": GPU_REQUIRED_CODE}
+            )
+        except FailedError as error:
+            return json_response(500, {"error": str(error), "code": error.code})
+        return json_response(200, payload)
 
     @app.post("/rerank")
     async def rerank(request: Request) -> Response:

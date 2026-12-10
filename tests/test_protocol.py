@@ -1,15 +1,19 @@
 import pytest
 
 from onesmcp_embeddings_linux.protocol import (
+    COLBERT_DEFAULT_MAX_LENGTH,
+    MAX_COLBERT_TEXTS,
     MAX_TEXTS,
     BadRequest,
     openai_models_payload,
+    parse_colbert,
     parse_encode,
     parse_openai_embeddings,
     parse_rerank,
     plural_text,
     processor_allowed,
     too_many,
+    too_many_colbert,
 )
 
 
@@ -23,6 +27,36 @@ def test_too_many_boundary():
     refusal = too_many(MAX_TEXTS + 1)
     assert refusal is not None
     assert refusal["code"] == "too_much"
+
+
+def test_too_many_colbert_boundary():
+    assert too_many_colbert(MAX_COLBERT_TEXTS) is None
+    refusal = too_many_colbert(MAX_COLBERT_TEXTS + 1)
+    assert refusal is not None
+    assert refusal["code"] == "too_much"
+    assert "мультивектор" in refusal["error"]
+
+
+def test_parse_colbert_defaults_and_limits():
+    texts, batch_size, max_length = parse_colbert(
+        {"texts": ["a", "b"]}, max_tokens=8192
+    )
+    assert (texts, batch_size, max_length) == (["a", "b"], 64, COLBERT_DEFAULT_MAX_LENGTH)
+
+    assert (
+        parse_colbert({"texts": ["a"], "max_length": 1024}, max_tokens=8192)[2]
+        == 1024
+    )
+    # Контекст модели меньше умолчания — берём потолок, а не больше него.
+    assert parse_colbert({"texts": ["a"]}, max_tokens=256)[2] == 256
+
+
+@pytest.mark.parametrize("max_length", [0, -1, 8193, True, "512", 1.5])
+def test_parse_colbert_rejects_bad_max_length(max_length):
+    with pytest.raises(BadRequest):
+        parse_colbert(
+            {"texts": ["a"], "max_length": max_length}, max_tokens=8192
+        )
 
 
 def test_parse_encode_defaults():

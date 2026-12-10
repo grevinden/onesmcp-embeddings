@@ -3,7 +3,9 @@
 HTTP-служба эмбеддингов для [one-s-mcp](https://github.com/) на Linux-машине с GPU.
 Говорит тем же протоколом, что встроенный `mcp_embeddings`: `GET /stats`,
 `POST /encode`, `POST /encode_hybrid`, `POST /rerank`. Дополнительно есть
-OpenAI-совместимые `POST /v1/embeddings`, `GET /v1/models` и дашборд на `/dashboard`.
+`POST /encode_colbert` — все три представления `bge-m3` (dense, sparse и
+ColBERT) одним проходом, — OpenAI-совместимые `POST /v1/embeddings`,
+`GET /v1/models` и дашборд на `/dashboard`.
 
 Служба нужна, чтобы вынести расчёт отпечатков с Windows-машины на отдельный
 компьютер с видеокартой. MCP-сервисы, базы и gateway остаются на Windows;
@@ -26,6 +28,8 @@ Windows: 127.0.0.1:60174  ──portproxy──▶  tower:60174 ─▶FlagEmbedd
 ## Возможности
 
 - плотные и разреженные (sparse) векторы `BAAI/bge-m3`;
+- мультивектор ColBERT (`POST /encode_colbert`): dense, sparse и токен-векторы
+  для late interaction одним проходом модели;
 - побайтовое совпадение с живой службой one-s-mcp на CPU-эталоне
   (`dense maxdiff = 0.0`, sparse ids/values равны);
 - переранжирование `BAAI/bge-reranker-v2-m3`, если веса доступны;
@@ -48,7 +52,7 @@ uv, установленный как snap (`/snap/bin/uv`, `/snap/bin/uvx`).
 Разовый запуск:
 
 ```bash
-uvx --from git+https://github.com/grevinden/onesmcp-embeddings@v0.1.13 \
+uvx --from git+https://github.com/grevinden/onesmcp-embeddings@v0.1.14 \
     onesmcp-embeddings-linux
 ```
 
@@ -56,7 +60,7 @@ uvx --from git+https://github.com/grevinden/onesmcp-embeddings@v0.1.13 \
 видит процесс как часть юнита, и логи попадают в `journalctl --user -u`:
 
 ```bash
-uv tool install --from git+https://github.com/grevinden/onesmcp-embeddings@v0.1.13 \
+uv tool install --from git+https://github.com/grevinden/onesmcp-embeddings@v0.1.14 \
     onesmcp-embeddings-linux
 ```
 
@@ -70,7 +74,7 @@ uv tool install --from git+https://github.com/grevinden/onesmcp-embeddings@v0.1.
 Если хочется скачать заранее и видеть прогресс в терминале:
 
 ```bash
-uvx --from git+https://github.com/grevinden/onesmcp-embeddings@v0.1.13 \
+uvx --from git+https://github.com/grevinden/onesmcp-embeddings@v0.1.14 \
     onesmcp-embeddings-download-models
 ```
 
@@ -82,6 +86,9 @@ curl -s http://127.0.0.1:60174/health
 curl -s -X POST http://127.0.0.1:60174/encode \
   -H 'Content-Type: application/json' \
   -d '{"texts":["Пример текста"],"batch_size":8}'
+curl -s -X POST http://127.0.0.1:60174/encode_colbert \
+  -H 'Content-Type: application/json' \
+  -d '{"texts":["Пример текста"],"max_length":512}'
 curl -s -X POST http://127.0.0.1:60174/rerank \
   -H 'Content-Type: application/json' \
   -d '{"query":"запрос","candidates":[["a","первый текст"],["b","второй текст"]]}'
@@ -166,6 +173,55 @@ curl -s -X POST http://127.0.0.1:60174/v1/embeddings \
 с длиной входа, поэтому для текстов близко к пределу уменьшайте `batch_size`:
 служба не пересчитывает батч сама и не дробит его по токенам.
 
+## ColBERT: все представления модели
+
+`POST /encode_colbert` — расширение протокола: за один проход `bge-m3` отдаёт
+все три представления, которые модель умеет.
+
+- `dense` — плотный вектор 1024 (смысл);
+- `sparse_indices` + `sparse_values` — лексические веса BM25;
+- `colbert` — вектор на каждый токен для late interaction.
+
+```bash
+curl -s -X POST http://127.0.0.1:60174/encode_colbert \
+  -H 'Content-Type: application/json' \
+  -d '{"texts":["как чинить ошибку проведения документа"],"max_length":512}'
+```
+
+Ответ:
+
+```json
+{"vectors":[{"dense":[0.011,-0.002],"sparse_indices":[101,2048],"sparse_values":[0.42,0.18],"colbert":[[0.07,-0.01],[0.02,0.05]]}],"max_length":512}
+```
+
+`colbert` — список токен-векторов; его длина равна числу токенов после
+токенизации, включая служебные. Токен-векторы приходят уже единичной длины:
+модель их нормирует, служба только отдаёт. Близость пары
+«запрос — документ» считается late interaction:
+
+```
+score = Σ_i max_j dot(q_i, d_j)
+```
+
+Служба эту близость не считает: она отдаёт представления, а хранение и отбор —
+на стороне клиента (косинус для dense, скалярное произведение для sparse,
+формула выше для ColBERT; итог — взвешенная сумма или RRF, затем `/rerank`
+на верхушке). `/stats` и `/v1/models` сообщают
+`capabilities: ["dense", "sparse", "colbert"]`, чтобы клиент не гадал.
+
+Ограничения именно этого маршрута:
+
+- до **512** текстов за запрос: мультивектор тяжёлый, ответ растёт по токенам;
+- `max_length` — от 1 до `MCP_EMBEDDINGS_MAX_TOKENS`, по умолчанию **512**.
+  Больше обычно не нужно: ColBERT рассчитан на пассажи, а хранение
+  токен-векторов растёт линейно от длины (512 токенов — около 2 МБ на текст
+  во float32);
+- пустой список текстов возвращает пустой `vectors`, как и остальные маршруты.
+
+Родная служба `mcp_embeddings` этого маршрута не знает: его понимает только
+эта реализация и её контейнер. Клиент должен быть готов к `404` на старом
+звене и либо обновить службу, либо не использовать ColBERT.
+
 ## Параметры моделей для клиентов
 
 Когда клиент при настройке спрашивает параметры модели, используйте эту
@@ -188,13 +244,13 @@ curl -s -X POST http://127.0.0.1:60174/v1/embeddings \
 
 | Каноническое имя | Псевдонимы | Значение или поведение |
 | --- | --- | --- |
-| `base_url` | `api_base`, `endpoint`, `url`, `api_url` | OpenAI-совместимый API: `http://192.168.1.99:60174/v1`. Собственные маршруты (`/encode`, `/encode_hybrid`, `/rerank`) работают без `/v1`. |
+| `base_url` | `api_base`, `endpoint`, `url`, `api_url` | OpenAI-совместимый API: `http://192.168.1.99:60174/v1`. Собственные маршруты (`/encode`, `/encode_hybrid`, `/encode_colbert`, `/rerank`) работают без `/v1`. |
 | `api_key` | `token`, `Authorization`, `api_token` | Любая непустая строка, например `not-needed`. Ключ не проверяется, но большинство клиентов требуют его наличия. |
 | `model` | `model_id`, `model_name`, `embedding_model`, `engine`, `deployment` | Для эмбеддингов — `BAAI/bge-m3`, для реранкера — `BAAI/bge-reranker-v2-m3`. В `/v1/embeddings` поле `model` не проверяется и не влияет на результат: в ответе всё равно возвращается фактически загруженная модель. `/v1/models` отдаёт оба идентификатора. |
 | `input` | `texts`, `text`, `documents`, `sentences`, `queries`, `inputs` | В `/v1/embeddings` — строка или массив строк. В собственных маршрутах — поле `texts` (массив). Не более 2048 текстов; тело запроса — до 8 МиБ. |
 | `dimensions` | `dim`, `d`, `embedding_dim`, `embedding_dimensions`, `vector_size`, `size`, `output_dim`, `n_dims`, `truncate_dim` | Размер плотного вектора — **1024**, фиксирован. Если клиент передаёт `dimensions`, поле игнорируется: урезать вектор нельзя. У sparse-части из `/encode_hybrid` длина переменная (`sparse_indices` + `sparse_values`). |
 | `encoding_format` | `format`, `response_format` | `float` (по умолчанию) или `base64`. `base64` — те же float32 в little-endian. Собственные маршруты всегда возвращают числа JSON. |
-| `batch_size` | `batch`, `chunk_size` | В `/encode` и `/encode_hybrid` — положительное целое, по умолчанию `64`. В `/v1/embeddings` жёстко равно `64`, клиентское значение игнорируется. У реранкера батч задаётся на сервере. |
+| `batch_size` | `batch`, `chunk_size` | В `/encode`, `/encode_hybrid` и `/encode_colbert` — положительное целое, по умолчанию `64`. В `/v1/embeddings` жёстко равно `64`, клиентское значение игнорируется. У реранкера батч задаётся на сервере. |
 | `bulk` | `is_bulk`, `indexing`, `mode` | Принимается для совместимости и игнорируется: очередь расчёта одна, `bulk` больше не меняет поведение. В `/v1/embeddings` не используется. |
 | `task` | `input_type`, `type`, `purpose`, `query/document` | Не поддерживается. Служба не различает запрос и документ и не добавляет префиксы. Оставьте значение по умолчанию или не передавайте поле. |
 | `normalize` | `normalize_embeddings`, `l2_normalize` | Плотные вектора уже L2-нормализованы движком FlagEmbedding. Повторно нормализовать не нужно; косинусная близость равна скалярному произведению. Клиентское поле ни на что не влияет. |
@@ -207,14 +263,15 @@ curl -s -X POST http://127.0.0.1:60174/v1/embeddings \
 | Параметр | Псевдонимы | Наше значение |
 | --- | --- | --- |
 | `max_tokens` (эмбеддинги) | `max_length`, `max_seq_len`, `n_ctx`, `context_length`, `max_input_tokens` | `8192` (`MCP_EMBEDDINGS_MAX_TOKENS`). Токенизатор bge-m3 объявляет `model_max_length=8192` (позиционных эмбеддингов 8194), и служба по умолчанию использует этот предел. Запросом изменить нельзя. |
+| `max_length` (мультивектор) | `max_length`, `max_seq_len` | Только `/encode_colbert`: 1…`MCP_EMBEDDINGS_MAX_TOKENS`, по умолчанию `512`. Запросом можно уменьшить или увеличить в этих пределах. |
 | `max_length` (реранкер) | `rerank_max_length`, `max_seq_len`, `context_length` | `1024` на пару «запрос + документ» (`MCP_EMBEDDINGS_RERANK_MAX_LENGTH`). |
 | `device` | `accelerator`, `runtime`, `gpu` | `auto` → `cuda`, если видеокарта доступна. CPU используется только при явной настройке и разрешении заголовком `x-onesmcp-compute-processor`. |
 | `dtype` | `precision`, `fp16`, `half`, `compute_dtype` | `fp16` на CUDA, `fp32` на CPU (`MCP_EMBEDDINGS_FP16`). |
 | `pooling` | `pooling_method` | `cls` — фиксировано в FlagEmbedding. |
 | `query_instruction` | `instruction`, `prefix`, `query_prefix` | Пусто. Модель не ждёт префикса вида «Represent this sentence…»; добавление префикса испортит совместимость векторов. |
 | `rerank_model` | `reranker`, `cross_encoder` | `BAAI/bge-reranker-v2-m3`, режим `auto` (только на CUDA), `on` или `off` (`MCP_EMBEDDINGS_RERANK_MODE`). Выбрать реранкер запросом нельзя. |
-| `sparse` | `return_sparse`, `hybrid`, `lexical`, `multi_vector` | Доступно только в `/encode_hybrid`: `dense`, `sparse_indices`, `sparse_values`. В OpenAI-совместимом API отдаётся только плотный вектор. |
-| `colbert` | `return_colbert_vecs`, `multi_vector`, `late_interaction` | Не возвращается. |
+| `sparse` | `return_sparse`, `hybrid`, `lexical`, `multi_vector` | Доступно в `/encode_hybrid` (dense + sparse) и `/encode_colbert` (dense + sparse + токен-векторы): `dense`, `sparse_indices`, `sparse_values`. В OpenAI-совместимом API отдаётся только плотный вектор. |
+| `colbert` | `return_colbert_vecs`, `multi_vector`, `late_interaction` | Только `/encode_colbert` — поле `colbert`: токен-векторы для late interaction. По умолчанию `max_length=512`; в остальных маршрутах не возвращается. |
 | `top_k` | `score_threshold`, `min_score`, `limit` | Сервер не фильтрует и не сортирует: `/rerank` возвращает score от `0` до `1` для каждого кандидата. Отбор делайте на стороне клиента. |
 | `language` | `lang`, `locale` | Многоязычная модель, отдельного параметра языка нет. |
 
@@ -223,7 +280,7 @@ curl -s -X POST http://127.0.0.1:60174/v1/embeddings \
 Готовый пример лежит в `onesmcp-embeddings.service`. Установка:
 
 ```bash
-uv tool install --from git+https://github.com/grevinden/onesmcp-embeddings@v0.1.13 \
+uv tool install --from git+https://github.com/grevinden/onesmcp-embeddings@v0.1.14 \
     onesmcp-embeddings-linux
 mkdir -p ~/.config/systemd/user
 cp onesmcp-embeddings.service ~/.config/systemd/user/
@@ -315,7 +372,7 @@ docker build -t onesmcp-embeddings:local .
 ```bash
 docker run --rm --gpus all -p 127.0.0.1:80:80 \
   -v "$HOME/.cache/huggingface:/root/.cache/huggingface" \
-  ghcr.io/grevinden/onesmcp-embeddings:0.1.13
+  ghcr.io/grevinden/onesmcp-embeddings:0.1.14
 ```
 
 Внутренний порт можно изменить переменной `ONESMCP_EMBEDDINGS_PORT`. В образе
@@ -386,10 +443,14 @@ uv run python -m onesmcp_embeddings_linux
 
 В каталоге `scripts/` есть проверки протокола, сверка с эталоном живой
 службы и нагрузочная проверка границ [`scripts/load_test.py`](scripts/load_test.py).
+Для нового маршрута — [`scripts/verify_colbert.py`](scripts/verify_colbert.py):
+он проверяет на живой модели форму трёх представлений, единичную длину
+токен-векторов, отказ на `max_length` сверх контекста и то, что late
+interaction ставит релевантный пассаж выше шума.
 Результаты последнего прогона — в [`docs/LOAD_TEST.md`](docs/LOAD_TEST.md);
 эталоны лежат в `tests/fixtures/`.
 
-Версии фиксируются тегами `vX.Y.Z`. Текущая версия — `0.1.13`. Она хранится
+Версии фиксируются тегами `vX.Y.Z`. Текущая версия — `0.1.14`. Она хранится
 только в `onesmcp_embeddings_linux/__init__.py`, а `pyproject.toml` читает её
 оттуда через `[tool.hatch.version]`.
 
