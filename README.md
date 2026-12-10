@@ -48,7 +48,7 @@ uv, установленный как snap (`/snap/bin/uv`, `/snap/bin/uvx`).
 Разовый запуск:
 
 ```bash
-uvx --from git+https://github.com/grevinden/onesmcp-embeddings@v0.1.11 \
+uvx --from git+https://github.com/grevinden/onesmcp-embeddings@v0.1.12 \
     onesmcp-embeddings-linux
 ```
 
@@ -56,7 +56,7 @@ uvx --from git+https://github.com/grevinden/onesmcp-embeddings@v0.1.11 \
 видит процесс как часть юнита, и логи попадают в `journalctl --user -u`:
 
 ```bash
-uv tool install --from git+https://github.com/grevinden/onesmcp-embeddings@v0.1.11 \
+uv tool install --from git+https://github.com/grevinden/onesmcp-embeddings@v0.1.12 \
     onesmcp-embeddings-linux
 ```
 
@@ -70,7 +70,7 @@ uv tool install --from git+https://github.com/grevinden/onesmcp-embeddings@v0.1.
 Если хочется скачать заранее и видеть прогресс в терминале:
 
 ```bash
-uvx --from git+https://github.com/grevinden/onesmcp-embeddings@v0.1.11 \
+uvx --from git+https://github.com/grevinden/onesmcp-embeddings@v0.1.12 \
     onesmcp-embeddings-download-models
 ```
 
@@ -104,7 +104,9 @@ curl -s -X POST http://127.0.0.1:60174/rerank \
 User-Agent, активные запросы и разбивку по маршрутам; таблицы перечисляют
 клиентов, активные запросы, маршруты и последние отказы с кодом, объёмом тела и
 числом текстов. Клиент определяется по `X-Forwarded-For` (если служба стоит за
-гейтвеем), иначе по адресу соединения.
+гейтвеем), иначе по адресу соединения. Заголовок служба не проверяет: авторизации
+нет, поэтому на открытом порте любой клиент может приписать себе чужой адрес —
+панель показывает адрес, который ей назвали, а не подлинного отправителя.
 
 Источник данных — `GET /metrics?window=300`, где `window` — число секунд от 1
 до 3600; ответ содержит блоки `stats` и `telemetry` с группировкой по клиентам.
@@ -221,7 +223,7 @@ curl -s -X POST http://127.0.0.1:60174/v1/embeddings \
 Готовый пример лежит в `onesmcp-embeddings.service`. Установка:
 
 ```bash
-uv tool install --from git+https://github.com/grevinden/onesmcp-embeddings@v0.1.11 \
+uv tool install --from git+https://github.com/grevinden/onesmcp-embeddings@v0.1.12 \
     onesmcp-embeddings-linux
 mkdir -p ~/.config/systemd/user
 cp onesmcp-embeddings.service ~/.config/systemd/user/
@@ -307,7 +309,7 @@ docker build -t onesmcp-embeddings:local .
 ```bash
 docker run --rm --gpus all -p 127.0.0.1:80:80 \
   -v "$HOME/.cache/huggingface:/root/.cache/huggingface" \
-  ghcr.io/grevinden/onesmcp-embeddings:0.1.11
+  ghcr.io/grevinden/onesmcp-embeddings:0.1.12
 ```
 
 Внутренний порт можно изменить переменной `ONESMCP_EMBEDDINGS_PORT`. В образе
@@ -381,7 +383,7 @@ uv run python -m onesmcp_embeddings_linux
 Результаты последнего прогона — в [`docs/LOAD_TEST.md`](docs/LOAD_TEST.md);
 эталоны лежат в `tests/fixtures/`.
 
-Версии фиксируются тегами `vX.Y.Z`. Текущая версия — `0.1.11`. Она хранится
+Версии фиксируются тегами `vX.Y.Z`. Текущая версия — `0.1.12`. Она хранится
 только в `onesmcp_embeddings_linux/__init__.py`, а `pyproject.toml` читает её
 оттуда через `[tool.hatch.version]`.
 
