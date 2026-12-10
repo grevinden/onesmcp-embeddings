@@ -36,8 +36,9 @@ Windows: 127.0.0.1:60174  ──portproxy──▶  tower:60174 ─▶FlagEmbedd
   приходит, только пока модель прогревается;
 - gzip для `/rerank`, обе формы запроса (старая и пакетная);
 - OpenAI-совместимые `POST /v1/embeddings` и `GET /v1/models`;
-- живой дашборд `/dashboard` (NiceGUI): состояние модели, группы отказов, коды
-  и таблицы маршрутов и последних отказов; `/` ведёт на него.
+- живой дашборд `/dashboard` (NiceGUI): клиенты и их активные запросы, схема
+  потока, доли маршрутов, полосы «клиент × маршрут» и последние отказы;
+  обновляется событиями, без перезагрузки страницы; `/` ведёт на него.
 
 ## Быстрый старт
 
@@ -47,7 +48,7 @@ uv, установленный как snap (`/snap/bin/uv`, `/snap/bin/uvx`).
 Разовый запуск:
 
 ```bash
-uvx --from git+https://github.com/grevinden/onesmcp-embeddings@v0.1.10 \
+uvx --from git+https://github.com/grevinden/onesmcp-embeddings@v0.1.11 \
     onesmcp-embeddings-linux
 ```
 
@@ -55,7 +56,7 @@ uvx --from git+https://github.com/grevinden/onesmcp-embeddings@v0.1.10 \
 видит процесс как часть юнита, и логи попадают в `journalctl --user -u`:
 
 ```bash
-uv tool install --from git+https://github.com/grevinden/onesmcp-embeddings@v0.1.10 \
+uv tool install --from git+https://github.com/grevinden/onesmcp-embeddings@v0.1.11 \
     onesmcp-embeddings-linux
 ```
 
@@ -69,7 +70,7 @@ uv tool install --from git+https://github.com/grevinden/onesmcp-embeddings@v0.1.
 Если хочется скачать заранее и видеть прогресс в терминале:
 
 ```bash
-uvx --from git+https://github.com/grevinden/onesmcp-embeddings@v0.1.10 \
+uvx --from git+https://github.com/grevinden/onesmcp-embeddings@v0.1.11 \
     onesmcp-embeddings-download-models
 ```
 
@@ -94,17 +95,24 @@ curl -s -X POST http://127.0.0.1:60174/rerank \
 ## Дашборд
 
 Страница `http://127.0.0.1:60174/dashboard` (корень `/` перенаправляет на неё)
-собрана на NiceGUI и обновляется сама каждые 2 секунды: карточки устройства,
-модели, аптайма, числа попыток прогрева и состояния реранкера, текущая ошибка
-модели, сводка запросов за окно (число, ошибки, процент, среднее и p95), группы
-отказов, коды вроде `too_much` или `engine_failed` и две таблицы — по маршрутам
-и последние отказы с кодом, объёмом тела и числом текстов. Графиков и панели
-настроек больше нет: источник данных один — `GET /metrics?window=300`, где
-`window` — число секунд от 1 до 3600; ответ содержит блоки `stats` и `telemetry`.
+собрана на NiceGUI и обновляется событиями: как только телеметрия или движок
+меняют состояние, панель точечно обновляет нужные элементы — без перезагрузки
+страницы по таймеру. Наверху — KPI (запросы, ошибки, p95, активные, клиенты) и
+схема потока «клиенты → в работе → GPU → модель» со стрелками, ниже — доли
+маршрутов на donut-диаграмме, горизонтальные полосы «клиент × маршрут» и лента
+запросов и ошибок за последние 5 минут. Карточки клиентов показывают IP,
+User-Agent, активные запросы и разбивку по маршрутам; таблицы перечисляют
+клиентов, активные запросы, маршруты и последние отказы с кодом, объёмом тела и
+числом текстов. Клиент определяется по `X-Forwarded-For` (если служба стоит за
+гейтвеем), иначе по адресу соединения.
+
+Источник данных — `GET /metrics?window=300`, где `window` — число секунд от 1
+до 3600; ответ содержит блоки `stats` и `telemetry` с группировкой по клиентам.
 
 Телеметрия хранится в памяти (последние 5000 запросов) и сбрасывается при
 перезапуске. Служебные опросы `/`, `/dashboard`, `/metrics`, `/health`, `/stats`,
-`/v1/models` и `/favicon.ico` в статистику не попадают.
+`/v1/models`, `/favicon.ico` и ассеты NiceGUI (`/_nicegui/`, `/socket.io/`) в
+статистику не попадают.
 
 ## OpenAI-совместимый API
 
@@ -213,7 +221,7 @@ curl -s -X POST http://127.0.0.1:60174/v1/embeddings \
 Готовый пример лежит в `onesmcp-embeddings.service`. Установка:
 
 ```bash
-uv tool install --from git+https://github.com/grevinden/onesmcp-embeddings@v0.1.10 \
+uv tool install --from git+https://github.com/grevinden/onesmcp-embeddings@v0.1.11 \
     onesmcp-embeddings-linux
 mkdir -p ~/.config/systemd/user
 cp onesmcp-embeddings.service ~/.config/systemd/user/
@@ -299,7 +307,7 @@ docker build -t onesmcp-embeddings:local .
 ```bash
 docker run --rm --gpus all -p 127.0.0.1:80:80 \
   -v "$HOME/.cache/huggingface:/root/.cache/huggingface" \
-  ghcr.io/grevinden/onesmcp-embeddings:0.1.10
+  ghcr.io/grevinden/onesmcp-embeddings:0.1.11
 ```
 
 Внутренний порт можно изменить переменной `ONESMCP_EMBEDDINGS_PORT`. В образе
@@ -373,7 +381,7 @@ uv run python -m onesmcp_embeddings_linux
 Результаты последнего прогона — в [`docs/LOAD_TEST.md`](docs/LOAD_TEST.md);
 эталоны лежат в `tests/fixtures/`.
 
-Версии фиксируются тегами `vX.Y.Z`. Текущая версия — `0.1.10`. Она хранится
+Версии фиксируются тегами `vX.Y.Z`. Текущая версия — `0.1.11`. Она хранится
 только в `onesmcp_embeddings_linux/__init__.py`, а `pyproject.toml` читает её
 оттуда через `[tool.hatch.version]`.
 
