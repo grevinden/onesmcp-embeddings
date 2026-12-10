@@ -1,8 +1,12 @@
-FROM nvidia/cuda:13.5.0-runtime-ubuntu24.04
+# uv берётся из официального образа, а не скриптом с astral.sh: сборка не
+# зависит от доступности этого хоста (на машине разработки он недоступен),
+# а версия фиксирована тем же тегом, что стояла в install.sh.
+FROM ghcr.io/astral-sh/uv:0.12.21 AS uvbin
 
 # Образ только для NVIDIA GPU: база — последний CUDA 13, отдельные варианты
-# под разные видеокарты не нужны. Пакет ставится из исходников этого же
-# коммита (контекст сборки), а не из ветки main: образ воспроизводим.
+# под разные видеокарты не нужны.
+FROM nvidia/cuda:13.5.0-runtime-ubuntu24.04
+
 ENV DEBIAN_FRONTEND=noninteractive \
     PYTHONUNBUFFERED=1 \
     PATH="/root/.local/bin:$PATH" \
@@ -15,12 +19,33 @@ RUN apt-get update \
       python3 python3-venv ca-certificates curl libgomp1 \
  && rm -rf /var/lib/apt/lists/*
 
-RUN curl -LsSf https://astral.sh/uv/0.12.21/install.sh | sh
+COPY --from=uvbin /uv /usr/local/bin/uv
+
+# Тяжёлый слой ставится в отдельный каталог, чтобы `COPY . /src` ниже его не
+# инвалидировал: окружение проекта лежит вне /src.
+ENV UV_PROJECT_ENVIRONMENT=/opt/onesmcp
 
 WORKDIR /src
-COPY . /src
-RUN uv tool install --from /src onesmcp-embeddings-linux \
+
+# Тяжёлый слой: только зависимости, по запертому uv.lock. Пересобирается лишь
+# при правке pyproject.toml или uv.lock — правки кода, README и docs его не
+# касаются, docker и кэш Buildx в CI (type=gha) отдают его готовым, и torch
+# с FlagEmbedding не качаются заново. --no-install-project: сам пакет здесь
+# не строится, исходники для этого слоя не нужны.
+COPY pyproject.toml uv.lock ./
+RUN uv sync --frozen --no-dev --no-install-project \
  && uv cache clean
+
+# Лёгкий слой: пакет из исходников этого же коммита (контекст сборки), а не
+# из ветки main: образ воспроизводим. --no-deps: зависимости уже в /opt/onesmcp,
+# здесь собирается и ставится только сам пакет — секунды вместо гигабайтов.
+COPY . /src
+RUN uv pip install --python /opt/onesmcp/bin/python --no-deps . \
+ && uv cache clean
+
+# Консольные EntryPoint (onesmcp-embeddings-linux, onesmcp-embeddings-download-models)
+# лежат в bin виртуального окружения.
+ENV PATH="/opt/onesmcp/bin:$PATH"
 
 # HF_HOME намеренно не задаём: Hugging Face сам находит кэш в ~/.cache.
 VOLUME ["/root/.cache/huggingface"]
