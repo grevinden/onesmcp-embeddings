@@ -59,6 +59,25 @@ _result_cache_configured = False
 ENCODE_HOLDER = "encode"
 RERANK_HOLDER = "rerank"
 
+# Измерение проверено на uvicorn 0.55 (h11): первый is_disconnected() лишь
+# распаузует чтение сокета, а FIN ушедшего клиента цикл событий обрабатывает
+# следующим витком. Ждём виток с запасом; 50 мс незаметны рядом с расчётом.
+DISCONNECT_SETTLE_SECONDS = 0.05
+
+
+async def client_gone(request: Request) -> bool:
+    """Отключился ли клиент.
+
+    Первый ``is_disconnected()`` при теле запроса больше 64 КиБ (HIGH_WATER
+    у uvicorn) всегда возвращает ``False``: до этого чтения буфера сокет
+    был на паузе и про FIN ничего не известно. Вызов распаузывает чтение,
+    так что повторная проверка после короткой паузы видит настоящий край.
+    """
+    if await request.is_disconnected():
+        return True
+    await asyncio.sleep(DISCONNECT_SETTLE_SECONDS)
+    return await request.is_disconnected()
+
 
 class TooMuchBody(Exception):
     """Тело запроса сверх предела: маршрут отвечает ``too_much`` (400)."""
@@ -209,7 +228,7 @@ def _gpu_gate_factory(settings: Settings) -> Callable[..., Awaitable[Any]]:
             if cached is not _CACHE_MISS:
                 return cached
         # Клиент мог отвалиться, пока ждал очередь: расчёт запускать не нужно.
-        if request is not None and await request.is_disconnected():
+        if request is not None and await client_gone(request):
             return None
         value = await asyncio.to_thread(work)
         if cache_key is not None and settings.cache_ttl > 0:
