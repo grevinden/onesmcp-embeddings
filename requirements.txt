@@ -11,3 +11,4 @@ fastapi>=0.165.2
 uvicorn[http]>=0.55.0
 nicegui>=4.1.0
 cashews>=7.6.0
+diskcache>=5.6.3

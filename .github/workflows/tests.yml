@@ -22,7 +22,7 @@ jobs:
 
       # Тесты проверяют чистую логику и живую службу: torch и FlagEmbedding
       # импортируются только в момент расчёта, поэтому тяжёлые колёса в CI не
-      # нужны. HTTP-стек (FastAPI, uvicorn, NiceGUI, cashews) подтягиваем явно:
+      # нужны. HTTP-стек (FastAPI, uvicorn, NiceGUI, cashews, diskcache) подтягиваем явно:
       # pytest собирает пакет без установки зависимостей проекта.
       - name: Run unit tests
-        run: uv run --no-project --with pytest --with huggingface-hub --with fastapi --with uvicorn --with nicegui --with cashews pytest -q
+        run: uv run --no-project --with pytest --with huggingface-hub --with fastapi --with uvicorn --with nicegui --with cashews --with diskcache pytest -q

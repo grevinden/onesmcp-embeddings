@@ -15,6 +15,7 @@ import io
 import json
 import struct
 import time
+import hashlib
 from dataclasses import asdict
 from typing import Any, Awaitable, Callable
 
@@ -49,6 +50,10 @@ from .telemetry import Telemetry
 # обслуживает расчёт по одному за раз.
 _gpu_cache = Cache()
 _gpu_cache.setup("mem://")
+
+# Дисковый кэш результатов расчёта: повторные одинаковые запросы не считаются.
+_result_cache = Cache()
+_result_cache_configured = False
 
 # Метка занятия в /stats, пока запрос держит замок.
 ENCODE_HOLDER = "encode"
@@ -150,11 +155,41 @@ async def rerank_body(request: Request) -> Any:
         raise Refusal({"error": str(error)}) from error
 
 
+# ---------- кэш результатов ----------
+_CACHE_MISS = object()
+
+
+def _ensure_result_cache(settings: Settings) -> Cache:
+    """Подготовить дисковый кэш результатов (один раз на процесс)."""
+    global _result_cache_configured
+    if not _result_cache_configured:
+        _result_cache.setup(
+            "disk://",
+            directory=settings.cache_dir,
+            shards=1,
+            eviction_policy="none",
+        )
+        _result_cache_configured = True
+    return _result_cache
+
+
+def _cache_key(settings: Settings, route: str, payload: dict[str, Any]) -> str:
+    body = {
+        "settings": asdict(settings),
+        "route": route,
+        "payload": payload,
+    }
+    raw = json.dumps(body, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return "calc:" + hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
 # ---------- гейт GPU ----------
 # Замок сериализует расчёт: ожидание без таймаута и без ошибок (проверено на
 # cashews 7.6: пик параллельных = 1, FIFO, исключение из-под замка пробрасывается).
 # TTL переживает самый длинный батч; блокирующий PyTorch уходит в to_thread.
 def _gpu_gate_factory(settings: Settings) -> Callable[..., Awaitable[Any]]:
+    cache = _ensure_result_cache(settings)
+
     @locked(
         _gpu_cache,
         ttl=settings.gpu_lock_ttl,
@@ -162,8 +197,24 @@ def _gpu_gate_factory(settings: Settings) -> Callable[..., Awaitable[Any]]:
         wait=True,
         check_interval=settings.gpu_lock_check_interval,
     )
-    async def on_gpu(work: Callable[[], Any]) -> Any:
-        return await asyncio.to_thread(work)
+    async def on_gpu(
+        work: Callable[[], Any],
+        *,
+        cache_key: str | None = None,
+        request: Request | None = None,
+    ) -> Any:
+        # Повторный одинаковый запрос: отдаём готовый результат без расчёта.
+        if cache_key is not None and settings.cache_ttl > 0:
+            cached = await cache.get(cache_key, default=_CACHE_MISS)
+            if cached is not _CACHE_MISS:
+                return cached
+        # Клиент мог отвалиться, пока ждал очередь: расчёт запускать не нужно.
+        if request is not None and await request.is_disconnected():
+            return None
+        value = await asyncio.to_thread(work)
+        if cache_key is not None and settings.cache_ttl > 0:
+            await cache.set(cache_key, value, expire=settings.cache_ttl)
+        return value
 
     return on_gpu
 
@@ -340,13 +391,28 @@ def register_routes(app: FastAPI, settings: Settings) -> None:
             return json_response(400, obj)
         return None
 
-    async def compute(request: Request, work: Callable[[], Any]) -> Any:
+    async def compute(
+        request: Request,
+        work: Callable[[], Any],
+        *,
+        route: str,
+        payload: dict[str, Any],
+    ) -> Any:
         """Расчёт под замком, но не раньше конца прогрева."""
+        cache_key = _cache_key(settings, route, payload)
+        if settings.cache_ttl > 0:
+            cached = await _ensure_result_cache(settings).get(cache_key, default=_CACHE_MISS)
+            if cached is not _CACHE_MISS:
+                return cached
         engine = engine_of(request)
         if engine_busy(engine):
             body, headers = busy_payload(WARMING_UP_CODE)
             raise BusyRefusal(body, headers["Retry-After"])
-        return await gate_of(request)(work)
+        return await gate_of(request)(
+            work,
+            cache_key=cache_key,
+            request=request,
+        )
 
     @app.get("/")
     async def root() -> Response:
@@ -423,7 +489,12 @@ def register_routes(app: FastAPI, settings: Settings) -> None:
                 }
 
         try:
-            payload = await compute(request, work)
+            payload = await compute(
+                request,
+                work,
+                route="encode_hybrid" if hybrid else "encode",
+                payload={"texts": texts, "hybrid": hybrid},
+            )
         except BusyRefusal as busy:
             return json_response(
                 503, busy.payload, {"Retry-After": busy.retry_after}
@@ -434,6 +505,8 @@ def register_routes(app: FastAPI, settings: Settings) -> None:
             )
         except FailedError as error:
             return json_response(500, {"error": str(error), "code": error.code})
+        if payload is None:
+            return Response(status_code=204)
         return json_response(200, payload)
 
     @app.post("/encode")
@@ -490,7 +563,12 @@ def register_routes(app: FastAPI, settings: Settings) -> None:
                 }
 
         try:
-            payload = await compute(request, work)
+            payload = await compute(
+                request,
+                work,
+                route="encode_colbert",
+                payload={"texts": texts, "max_length": max_length},
+            )
         except BusyRefusal as busy:
             return json_response(
                 503, busy.payload, {"Retry-After": busy.retry_after}
@@ -501,6 +579,8 @@ def register_routes(app: FastAPI, settings: Settings) -> None:
             )
         except FailedError as error:
             return json_response(500, {"error": str(error), "code": error.code})
+        if payload is None:
+            return Response(status_code=204)
         return json_response(200, payload)
 
     @app.post("/rerank")
@@ -546,7 +626,24 @@ def register_routes(app: FastAPI, settings: Settings) -> None:
                 return engine.rerank_compute(reranker, groups)
 
         try:
-            scores = await compute(request, work)
+            scores = await compute(
+                request,
+                work,
+                route="rerank",
+                payload={
+                    "batched": batched,
+                    "groups": [
+                        {
+                            "query": group.query,
+                            "candidates": [
+                                {"id": cid, "text": text}
+                                for cid, text in group.candidates
+                            ],
+                        }
+                        for group in groups
+                    ],
+                },
+            )
         except BusyRefusal as busy:
             return json_response(
                 503, busy.payload, {"Retry-After": busy.retry_after}
@@ -559,6 +656,8 @@ def register_routes(app: FastAPI, settings: Settings) -> None:
         except FailedError as error:
             engine.mark_reranker_failed()
             return json_response(500, {"error": str(error), "code": error.code})
+        if scores is None:
+            return Response(status_code=204)
         if batched:
             return json_response(200, {"scores": scores, "available": True})
         return json_response(
@@ -603,7 +702,12 @@ def register_routes(app: FastAPI, settings: Settings) -> None:
                 return engine.encode(texts, batch_size=64, headers=request.headers)
 
         try:
-            vectors = await compute(request, work)
+            vectors = await compute(
+                request,
+                work,
+                route="v1/embeddings",
+                payload={"texts": texts, "encoding_format": encoding},
+            )
         except BusyRefusal as busy:
             payload = openai_error_payload(
                 str(busy.payload.get("error", "")),
@@ -627,6 +731,8 @@ def register_routes(app: FastAPI, settings: Settings) -> None:
                     str(error), code=error.code, error_type="server_error"
                 ),
             )
+        if vectors is None:
+            return Response(status_code=204)
 
         if encoding == "base64":
             embeddings: list[Any] = [

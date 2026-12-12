@@ -73,3 +73,10 @@ class Settings:
     warmup_retry_seconds: float = _env_float(
         "ONESMCP_EMBEDDINGS_WARMUP_RETRY_SECONDS", 30.0
     )
+
+    # Дисковый кэш результатов расчёта: одинаковые запросы не считаются повторно.
+    cache_dir: str = _env(
+        "ONESMCP_EMBEDDINGS_CACHE_DIR",
+        os.path.expanduser("~/.cache/onesmcp-embeddings/calc"),
+    )
+    cache_ttl: float = _env_float("ONESMCP_EMBEDDINGS_CACHE_TTL", 86400.0)

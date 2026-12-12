@@ -52,7 +52,7 @@ uv, установленный как snap (`/snap/bin/uv`, `/snap/bin/uvx`).
 Разовый запуск:
 
 ```bash
-uvx --from git+https://github.com/grevinden/onesmcp-embeddings@v0.1.14 \
+uvx --from git+https://github.com/grevinden/onesmcp-embeddings@v0.1.15 \
     onesmcp-embeddings-linux
 ```
 
@@ -60,7 +60,7 @@ uvx --from git+https://github.com/grevinden/onesmcp-embeddings@v0.1.14 \
 видит процесс как часть юнита, и логи попадают в `journalctl --user -u`:
 
 ```bash
-uv tool install --from git+https://github.com/grevinden/onesmcp-embeddings@v0.1.14 \
+uv tool install --from git+https://github.com/grevinden/onesmcp-embeddings@v0.1.15 \
     onesmcp-embeddings-linux
 ```
 
@@ -74,7 +74,7 @@ uv tool install --from git+https://github.com/grevinden/onesmcp-embeddings@v0.1.
 Если хочется скачать заранее и видеть прогресс в терминале:
 
 ```bash
-uvx --from git+https://github.com/grevinden/onesmcp-embeddings@v0.1.14 \
+uvx --from git+https://github.com/grevinden/onesmcp-embeddings@v0.1.15 \
     onesmcp-embeddings-download-models
 ```
 
@@ -280,7 +280,7 @@ score = Σ_i max_j dot(q_i, d_j)
 Готовый пример лежит в `onesmcp-embeddings.service`. Установка:
 
 ```bash
-uv tool install --from git+https://github.com/grevinden/onesmcp-embeddings@v0.1.14 \
+uv tool install --from git+https://github.com/grevinden/onesmcp-embeddings@v0.1.15 \
     onesmcp-embeddings-linux
 mkdir -p ~/.config/systemd/user
 cp onesmcp-embeddings.service ~/.config/systemd/user/
@@ -372,7 +372,8 @@ docker build -t onesmcp-embeddings:local .
 ```bash
 docker run --rm --gpus all -p 127.0.0.1:80:80 \
   -v "$HOME/.cache/huggingface:/root/.cache/huggingface" \
-  ghcr.io/grevinden/onesmcp-embeddings:0.1.14
+  -v "$HOME/.cache/onesmcp-embeddings:/root/.cache/onesmcp-embeddings" \
+  ghcr.io/grevinden/onesmcp-embeddings:0.1.15
 ```
 
 Внутренний порт можно изменить переменной `ONESMCP_EMBEDDINGS_PORT`. В образе
@@ -410,6 +411,8 @@ curl -s http://127.0.0.1/v1/models
 | `ONESMCP_EMBEDDINGS_WARMUP_RETRY_SECONDS` | `30` | пауза между повторными прогревами после сбоя; `0` — не повторять |
 | `ONESMCP_EMBEDDINGS_GPU_LOCK_TTL` | `1800` | сколько секунд держится замок расчёта, если процесс завис |
 | `ONESMCP_EMBEDDINGS_GPU_LOCK_CHECK_INTERVAL` | `0.02` | как часто ждущий запрос проверяет очередь, секунды |
+| `ONESMCP_EMBEDDINGS_CACHE_DIR` | `~/.cache/onesmcp-embeddings/calc` | каталог дискового кэша результатов расчёта |
+| `ONESMCP_EMBEDDINGS_CACHE_TTL` | `86400` | время жизни записи кэша результатов, секунды; `0` — не читать и не писать кэш |
 | `ONESMCP_GPU_REQUIRED` | `0` | запретить CPU без заголовка `x-onesmcp-compute-processor` |
 | `ONESMCP_COMPUTE_PASS` | `` | объявлено для совместимости, не проверяется |
 | `ONESMCP_COMPUTE_SESSION` | — | не используется: адресат расчёта один |
@@ -450,7 +453,7 @@ interaction ставит релевантный пассаж выше шума.
 Результаты последнего прогона — в [`docs/LOAD_TEST.md`](docs/LOAD_TEST.md);
 эталоны лежат в `tests/fixtures/`.
 
-Версии фиксируются тегами `vX.Y.Z`. Текущая версия — `0.1.14`. Она хранится
+Версии фиксируются тегами `vX.Y.Z`. Текущая версия — `0.1.15`. Она хранится
 только в `onesmcp_embeddings_linux/__init__.py`, а `pyproject.toml` читает её
 оттуда через `[tool.hatch.version]`.
 

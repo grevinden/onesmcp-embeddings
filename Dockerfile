@@ -12,7 +12,8 @@ ENV DEBIAN_FRONTEND=noninteractive \
     PATH="/root/.local/bin:$PATH" \
     ONESMCP_EMBEDDINGS_HOST=0.0.0.0 \
     ONESMCP_EMBEDDINGS_PORT=80 \
-    ONESMCP_EMBEDDINGS_AUTO_DOWNLOAD=1
+    ONESMCP_EMBEDDINGS_AUTO_DOWNLOAD=1 \
+    ONESMCP_EMBEDDINGS_CACHE_DIR=/root/.cache/onesmcp-embeddings/calc
 
 RUN apt-get update \
  && apt-get install -y --no-install-recommends \
@@ -48,7 +49,8 @@ RUN uv pip install --python /opt/onesmcp/bin/python --no-deps . \
 ENV PATH="/opt/onesmcp/bin:$PATH"
 
 # HF_HOME намеренно не задаём: Hugging Face сам находит кэш в ~/.cache.
-VOLUME ["/root/.cache/huggingface"]
+# Дисковый кэш результатов расчёта живёт отдельно в /root/.cache/onesmcp-embeddings.
+VOLUME ["/root/.cache/huggingface", "/root/.cache/onesmcp-embeddings"]
 EXPOSE 80
 
 # Не liveness, а готовность: контейнер «здоров», когда модель посчиталась
